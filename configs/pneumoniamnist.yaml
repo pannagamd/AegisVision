@@ -1,0 +1,46 @@
+# PneumoniaMNIST configuration
+experiment_name: pneumoniamnist_resnet18
+seed: 42
+
+data:
+  dataset_type: medmnist
+  dataset_name: pneumoniamnist
+  data_dir: data/raw/medmnist # Override on Kaggle via --data-dir if pre-downloaded
+  download: true
+  medmnist_size: 28
+  image_size: 224
+  num_classes: 2
+  batch_size: 64
+  num_workers: 2
+  pin_memory: true
+  augmentation:
+    random_horizontal_flip: true
+    random_rotation_degrees: 10
+
+model:
+  architecture: resnet18
+  pretrained: true
+  dropout: 0.0
+  freeze_backbone: false
+
+training:
+  epochs: 20
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  optimizer: adam
+  scheduler: cosine
+  eta_min: 0.000001
+  mixed_precision: true
+  checkpoint_dir: models/checkpoints
+  log_dir: results/metrics
+
+evaluation:
+  metrics_dir: results/metrics
+  plots_dir: results/plots
+  confusion_matrix_dir: results/confusion_matrices
+
+attack:
+  method: fgsm
+  epsilons: [0.0, 0.005, 0.01, 0.02, 0.03, 0.05, 0.1]
+  clip_min: 0.0
+  clip_max: 1.0

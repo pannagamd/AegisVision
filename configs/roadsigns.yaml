@@ -1,0 +1,48 @@
+# Road Signs (class-per-folder image dataset) configuration
+experiment_name: roadsigns_resnet18
+seed: 42
+
+data:
+  dataset_type: image_folder
+  dataset_name: roadsigns
+  data_dir: data/raw/roadsigns # Override on Kaggle via --data-dir (e.g. /kaggle/input/...)
+  image_size: 224
+  num_classes: 43
+  split_ratios:
+    train: 0.70
+    val: 0.15
+    test: 0.15
+  batch_size: 64
+  num_workers: 2
+  pin_memory: true
+  augmentation:
+    random_horizontal_flip: false # Preserve directional traffic signs
+    random_rotation_degrees: 10
+
+model:
+  architecture: resnet18
+  pretrained: true
+  dropout: 0.0
+  freeze_backbone: false
+
+training:
+  epochs: 20
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  optimizer: adam
+  scheduler: cosine
+  eta_min: 0.000001
+  mixed_precision: true
+  checkpoint_dir: models/checkpoints
+  log_dir: results/metrics
+
+evaluation:
+  metrics_dir: results/metrics
+  plots_dir: results/plots
+  confusion_matrix_dir: results/confusion_matrices
+
+attack:
+  method: fgsm
+  epsilons: [0.0, 0.005, 0.01, 0.02, 0.03, 0.05, 0.1]
+  clip_min: 0.0
+  clip_max: 1.0

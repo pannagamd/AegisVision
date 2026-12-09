@@ -1,18 +1,31 @@
 ﻿# Datasets
 data/raw/
 data/processed/
+*.npz
 
 # Model checkpoints
-models/checkpoints/
+models/checkpoints/*
+!models/checkpoints/.gitkeep
 *.pth
 *.pt
 *.ckpt
 
-# Python
+# Generated outputs (preserve .gitkeep)
+results/metrics/*
+!results/metrics/.gitkeep
+results/plots/*
+!results/plots/.gitkeep
+results/confusion_matrices/*
+!results/confusion_matrices/.gitkeep
+
+# Python & testing caches
 __pycache__/
 *.py[cod]
 .venv/
 venv/
+.pytest_cache/
+.ruff_cache/
+*.tmp
 
 # Jupyter
 .ipynb_checkpoints/

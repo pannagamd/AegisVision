@@ -1,0 +1,267 @@
+"""Lightweight CPU-only local verification tests for AegisVision.
+
+These tests use synthetic data and ``pretrained=False`` so they never download
+datasets or pretrained ImageNet weights and never execute full training.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image
+from torch.utils.data import DataLoader, TensorDataset
+
+from src.attacks.fgsm import (
+    evaluate_fgsm_robustness,
+    fgsm_attack,
+    save_accuracy_vs_epsilon_plot,
+)
+from src.datasets.loaders import (
+    _extract_scalar_label,
+    create_dataloaders,
+    stratified_train_val_test_split,
+)
+from src.evaluation.evaluate import (
+    compute_classification_metrics,
+    evaluate_model,
+    save_confusion_matrix_plot,
+)
+from src.models.resnet import AegisResNet18, build_resnet18
+from src.training.train import train_model
+from src.utils import load_config, validate_config
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_FILES = [
+    PROJECT_ROOT / "configs" / "roadsigns.yaml",
+    PROJECT_ROOT / "configs" / "pneumoniamnist.yaml",
+    PROJECT_ROOT / "configs" / "pathmnist.yaml",
+]
+
+
+def _create_synthetic_image_folder(root: Path, num_classes: int = 3, per_class: int = 20) -> Path:
+    """Create a tiny class-per-folder RGB PNG dataset for testing."""
+    rng = np.random.default_rng(42)
+    for c in range(num_classes):
+        class_dir = root / f"class_{c}"
+        class_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(per_class):
+            arr = rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8)
+            Image.fromarray(arr, mode="RGB").save(class_dir / f"img_{idx:03d}.png")
+    return root
+
+
+@pytest.mark.parametrize("config_path", CONFIG_FILES)
+def test_config_loading_and_validation(config_path: Path) -> None:
+    config = load_config(config_path)
+    validate_config(config)
+    assert "experiment_name" in config
+    assert "data" in config and "model" in config and "training" in config
+
+
+def test_resnet18_cpu_init_and_forward() -> None:
+    model = AegisResNet18(num_classes=5, pretrained=False, dropout=0.1)
+    model.eval()
+
+    x_rgb = torch.rand(2, 3, 64, 64)
+    logits = model(x_rgb)
+    assert logits.shape == (2, 5)
+
+    x_gray = torch.rand(2, 1, 64, 64)
+    logits_gray = model(x_gray)
+    assert logits_gray.shape == (2, 5)
+
+    model.replace_head(num_classes=2, dropout=0.0)
+    assert model(x_rgb).shape == (2, 2)
+
+    model.set_backbone_trainable(False)
+    trainable_names = [n for n, p in model.named_parameters() if p.requires_grad]
+    assert all("fc." in name for name in trainable_names)
+
+
+def test_build_resnet18_from_config() -> None:
+    cfg = load_config(PROJECT_ROOT / "configs" / "pneumoniamnist.yaml")
+    cfg["model"]["pretrained"] = False
+    model = build_resnet18(cfg)
+    assert model.num_classes == 2
+
+
+def test_image_folder_loader_and_stratified_split(tmp_path: Path) -> None:
+    data_dir = _create_synthetic_image_folder(tmp_path / "roadsigns", num_classes=3, per_class=20)
+    cfg = load_config(PROJECT_ROOT / "configs" / "roadsigns.yaml")
+    cfg["data"]["data_dir"] = str(data_dir)
+    cfg["data"]["image_size"] = 32
+    cfg["data"]["batch_size"] = 8
+    cfg["data"]["num_workers"] = 0
+    cfg["data"]["pin_memory"] = False
+
+    bundle = create_dataloaders(cfg)
+    assert bundle.num_classes == 3
+    assert bundle.class_names == ["class_0", "class_1", "class_2"]
+    assert bundle.split_sizes == {"train": 42, "val": 9, "test": 9}
+
+    images, labels = next(iter(bundle.train_loader))
+    assert images.shape == (8, 3, 32, 32)
+    assert 0.0 <= float(images.min()) <= float(images.max()) <= 1.0
+    assert labels.dtype == torch.int64
+
+    # Reproducibility check for stratified split
+    targets = [c for c in range(3) for _ in range(20)]
+    tr1, va1, te1 = stratified_train_val_test_split(targets, seed=42)
+    tr2, va2, te2 = stratified_train_val_test_split(targets, seed=42)
+    assert np.array_equal(tr1, tr2)
+    assert np.array_equal(va1, va2)
+    assert np.array_equal(te1, te2)
+
+
+def test_medmnist_loader_mocked_no_download(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    class DummyMedMNIST(torch.utils.data.Dataset):
+        def __init__(self, split, transform=None, target_transform=None, download=False, as_rgb=False, root="", size=None):
+            self.split = split
+            self.transform = transform
+            self.target_transform = target_transform
+            self.length = 6
+
+        def __len__(self) -> int:
+            return self.length
+
+        def __getitem__(self, idx: int):
+            img = Image.fromarray(np.full((28, 28, 3), idx * 20, dtype=np.uint8), mode="RGB")
+            target = np.array([idx % 2], dtype=np.int64)
+            if self.transform is not None:
+                img = self.transform(img)
+            if self.target_transform is not None:
+                target = self.target_transform(target)
+            return img, target
+
+    import medmnist
+    monkeypatch.setattr(medmnist, "PneumoniaMNIST", DummyMedMNIST)
+
+    assert _extract_scalar_label(np.array([1])) == 1
+
+    cfg = load_config(PROJECT_ROOT / "configs" / "pneumoniamnist.yaml")
+    cfg["data"]["data_dir"] = str(tmp_path / "medmnist")
+    cfg["data"]["download"] = False
+    cfg["data"]["image_size"] = 32
+    cfg["data"]["batch_size"] = 4
+    cfg["data"]["num_workers"] = 0
+    cfg["data"]["pin_memory"] = False
+
+    bundle = create_dataloaders(cfg)
+    assert bundle.num_classes == 2
+    assert bundle.class_names == ["normal", "pneumonia"]
+    images, labels = next(iter(bundle.test_loader))
+    assert images.shape == (4, 3, 32, 32)
+    assert labels.dtype == torch.int64
+
+
+def test_fgsm_attack_and_robustness_eval(tmp_path: Path) -> None:
+    torch.manual_seed(0)
+    model = AegisResNet18(num_classes=3, pretrained=False)
+    model.eval()
+
+    x = torch.rand(4, 3, 32, 32)
+    y = torch.tensor([0, 1, 2, 1], dtype=torch.int64)
+
+    adv_zero = fgsm_attack(model, x, y, epsilon=0.0)
+    assert torch.allclose(adv_zero, x)
+
+    eps = 0.05
+    adv = fgsm_attack(model, x, y, epsilon=eps)
+    assert adv.shape == x.shape
+    assert float(adv.min()) >= 0.0 and float(adv.max()) <= 1.0
+    max_diff = float((adv - x).abs().max())
+    assert max_diff <= eps + 1e-6
+    assert max_diff > 0.0
+
+    loader = DataLoader(TensorDataset(x, y), batch_size=2)
+    summary = evaluate_fgsm_robustness(
+        model=model,
+        dataloader=loader,
+        epsilons=[0.0, 0.05],
+        device=torch.device("cpu"),
+    )
+    assert len(summary["accuracies"]) == 2
+    plot_path = save_accuracy_vs_epsilon_plot(
+        epsilons=summary["epsilons"],
+        accuracies=summary["accuracies"],
+        save_path=tmp_path / "fgsm_curve.png",
+    )
+    assert plot_path.is_file() and plot_path.stat().st_size > 0
+
+
+def test_evaluation_metrics_and_cm_plot(tmp_path: Path) -> None:
+    # Binary metrics check
+    y_true_bin = [0, 0, 1, 1, 1, 0]
+    y_pred_bin = [0, 1, 1, 1, 0, 0]
+    y_prob_bin = np.array(
+        [[0.9, 0.1], [0.4, 0.6], [0.2, 0.8], [0.1, 0.9], [0.7, 0.3], [0.8, 0.2]]
+    )
+    bin_metrics = compute_classification_metrics(
+        y_true_bin, y_pred_bin, y_prob_bin, class_names=["normal", "pneumonia"]
+    )
+    assert np.isclose(bin_metrics["accuracy"], 4 / 6)
+    assert np.isclose(bin_metrics["sensitivity"], 2 / 3)
+    assert np.isclose(bin_metrics["specificity"], 2 / 3)
+    assert bin_metrics["auc"] is not None
+
+    # Multi-class metrics check
+    y_true_mc = [0, 1, 2, 0, 1, 2]
+    y_pred_mc = [0, 1, 2, 0, 2, 1]
+    y_prob_mc = np.array(
+        [
+            [0.8, 0.1, 0.1],
+            [0.1, 0.8, 0.1],
+            [0.1, 0.1, 0.8],
+            [0.7, 0.2, 0.1],
+            [0.1, 0.3, 0.6],
+            [0.1, 0.6, 0.3],
+        ]
+    )
+    mc_metrics = compute_classification_metrics(
+        y_true_mc, y_pred_mc, y_prob_mc, class_names=["c0", "c1", "c2"]
+    )
+    assert np.isclose(mc_metrics["accuracy"], 4 / 6)
+    assert mc_metrics["auc"] is not None
+
+    # Model evaluation + CM PNG export
+    model = AegisResNet18(num_classes=2, pretrained=False)
+    x = torch.rand(4, 3, 32, 32)
+    y = torch.tensor([0, 1, 0, 1], dtype=torch.int64)
+    eval_res = evaluate_model(model, DataLoader(TensorDataset(x, y), batch_size=2), torch.device("cpu"))
+    assert eval_res["num_samples"] == 4
+
+    cm_path = save_confusion_matrix_plot(
+        cm=bin_metrics["confusion_matrix"],
+        class_names=["normal", "pneumonia"],
+        save_path=tmp_path / "cm.png",
+    )
+    assert cm_path.is_file() and cm_path.stat().st_size > 0
+
+
+def test_training_pipeline_smoke_cpu(tmp_path: Path) -> None:
+    data_dir = _create_synthetic_image_folder(tmp_path / "tiny_data", num_classes=2, per_class=10)
+    cfg = load_config(PROJECT_ROOT / "configs" / "roadsigns.yaml")
+    cfg["experiment_name"] = "smoke_test"
+    cfg["data"]["data_dir"] = str(data_dir)
+    cfg["data"]["image_size"] = 32
+    cfg["data"]["batch_size"] = 4
+    cfg["data"]["num_workers"] = 0
+    cfg["data"]["pin_memory"] = False
+    cfg["model"]["pretrained"] = False
+    cfg["training"]["epochs"] = 1
+    cfg["training"]["mixed_precision"] = False
+    cfg["training"]["checkpoint_dir"] = str(tmp_path / "checkpoints")
+    cfg["training"]["log_dir"] = str(tmp_path / "logs")
+
+    summary = train_model(cfg, device=torch.device("cpu"))
+    assert Path(summary["best_checkpoint"]).is_file()
+    assert Path(summary["last_checkpoint"]).is_file()
+
+    log_file = tmp_path / "logs" / "smoke_test_train_log.json"
+    assert log_file.is_file()
+    loaded_log = json.loads(log_file.read_text(encoding="utf-8"))
+    assert len(loaded_log["history"]) == 1

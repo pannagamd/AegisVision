@@ -1,0 +1,269 @@
+"""Dataset loading, transforms, and reproducible stratified splitting."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+import medmnist
+import numpy as np
+import torch
+from medmnist import INFO
+from PIL import Image
+from sklearn.model_selection import train_test_split
+from torch.utils.data import DataLoader, Dataset
+from torchvision import transforms
+from torchvision.datasets import ImageFolder
+
+from src.utils import ensure_dir
+
+
+@dataclass
+class DataBundle:
+    """Container holding train/val/test DataLoaders and dataset metadata."""
+
+    train_loader: DataLoader
+    val_loader: DataLoader
+    test_loader: DataLoader
+    num_classes: int
+    class_names: list[str]
+    split_sizes: dict[str, int]
+
+
+def _to_rgb(image: Image.Image) -> Image.Image:
+    """Convert any PIL image (e.g., grayscale or RGBA) to 3-channel RGB."""
+    return image.convert("RGB") if image.mode != "RGB" else image
+
+
+def _extract_scalar_label(target: Any) -> int:
+    """Convert MedMNIST array-like target labels into a scalar Python int."""
+    arr = np.asarray(target).reshape(-1)
+    return int(arr[0])
+
+
+def build_transforms(
+    image_size: int,
+    augmentation_cfg: dict[str, Any] | None = None,
+) -> tuple[transforms.Compose, transforms.Compose]:
+    """Build train and eval transforms outputting [0, 1] RGB tensors.
+
+    Normalization is intentionally omitted here because ``AegisResNet18``
+    applies ImageNet normalization inside ``forward``.
+    """
+    aug = augmentation_cfg or {}
+    train_ops: list[Any] = [
+        transforms.Resize((image_size, image_size)),
+        transforms.Lambda(_to_rgb),
+    ]
+
+    if bool(aug.get("random_horizontal_flip", False)):
+        train_ops.append(transforms.RandomHorizontalFlip(p=0.5))
+
+    rotation_deg = float(aug.get("random_rotation_degrees", 0.0))
+    if rotation_deg > 0.0:
+        train_ops.append(transforms.RandomRotation(degrees=rotation_deg))
+
+    train_ops.append(transforms.ToTensor())
+
+    eval_ops = [
+        transforms.Resize((image_size, image_size)),
+        transforms.Lambda(_to_rgb),
+        transforms.ToTensor(),
+    ]
+
+    return transforms.Compose(train_ops), transforms.Compose(eval_ops)
+
+
+class TransformSubset(Dataset):
+    """Subset of an ImageFolder dataset with its own split-specific transform."""
+
+    def __init__(
+        self,
+        base_dataset: ImageFolder,
+        indices: Sequence[int],
+        transform: transforms.Compose | None = None,
+    ) -> None:
+        self.base_dataset = base_dataset
+        self.indices = [int(i) for i in indices]
+        self.transform = transform
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, int]:
+        path, target = self.base_dataset.samples[self.indices[idx]]
+        image = _to_rgb(self.base_dataset.loader(path))
+        if self.transform is not None:
+            image = self.transform(image)
+        return image, int(target)
+
+
+def stratified_train_val_test_split(
+    targets: Sequence[int],
+    train_ratio: float = 0.70,
+    val_ratio: float = 0.15,
+    test_ratio: float = 0.15,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Perform reproducible stratified 70:15:15 train/validation/test splitting."""
+    total_ratio = train_ratio + val_ratio + test_ratio
+    if not np.isclose(total_ratio, 1.0, atol=1e-4):
+        raise ValueError(f"Split ratios must sum to 1.0, got {total_ratio:.4f}")
+    if min(train_ratio, val_ratio, test_ratio) <= 0.0:
+        raise ValueError("All split ratios (train, val, test) must be > 0")
+
+    targets_arr = np.asarray(targets, dtype=np.int64)
+    all_indices = np.arange(len(targets_arr))
+
+    train_idx, temp_idx, _, temp_targets = train_test_split(
+        all_indices,
+        targets_arr,
+        train_size=train_ratio,
+        stratify=targets_arr,
+        random_state=seed,
+    )
+
+    val_fraction_of_temp = val_ratio / (val_ratio + test_ratio)
+    val_idx, test_idx = train_test_split(
+        temp_idx,
+        train_size=val_fraction_of_temp,
+        stratify=temp_targets,
+        random_state=seed,
+    )
+    return train_idx, val_idx, test_idx
+
+
+def _make_dataloader(
+    dataset: Dataset,
+    batch_size: int,
+    shuffle: bool,
+    num_workers: int,
+    pin_memory: bool,
+) -> DataLoader:
+    """Create a DataLoader with consistent configuration."""
+    effective_pin_memory = bool(pin_memory and torch.cuda.is_available())
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=effective_pin_memory,
+    )
+
+
+def _load_image_folder_bundle(
+    data_cfg: dict[str, Any],
+    train_transform: transforms.Compose,
+    eval_transform: transforms.Compose,
+    seed: int,
+) -> DataBundle:
+    """Load a class-per-folder dataset and apply stratified 70:15:15 splitting."""
+    data_dir = Path(data_cfg["data_dir"])
+    if not data_dir.is_dir():
+        raise FileNotFoundError(f"ImageFolder dataset directory not found: {data_dir}")
+
+    base_dataset = ImageFolder(root=str(data_dir))
+    if len(base_dataset) == 0:
+        raise ValueError(f"No images found in ImageFolder directory: {data_dir}")
+
+    ratios = data_cfg.get("split_ratios", {"train": 0.70, "val": 0.15, "test": 0.15})
+    train_idx, val_idx, test_idx = stratified_train_val_test_split(
+        targets=base_dataset.targets,
+        train_ratio=float(ratios.get("train", 0.70)),
+        val_ratio=float(ratios.get("val", 0.15)),
+        test_ratio=float(ratios.get("test", 0.15)),
+        seed=seed,
+    )
+
+    train_ds = TransformSubset(base_dataset, train_idx, transform=train_transform)
+    val_ds = TransformSubset(base_dataset, val_idx, transform=eval_transform)
+    test_ds = TransformSubset(base_dataset, test_idx, transform=eval_transform)
+
+    batch_size = int(data_cfg.get("batch_size", 64))
+    num_workers = int(data_cfg.get("num_workers", 2))
+    pin_memory = bool(data_cfg.get("pin_memory", True))
+
+    return DataBundle(
+        train_loader=_make_dataloader(train_ds, batch_size, True, num_workers, pin_memory),
+        val_loader=_make_dataloader(val_ds, batch_size, False, num_workers, pin_memory),
+        test_loader=_make_dataloader(test_ds, batch_size, False, num_workers, pin_memory),
+        num_classes=len(base_dataset.classes),
+        class_names=list(base_dataset.classes),
+        split_sizes={"train": len(train_ds), "val": len(val_ds), "test": len(test_ds)},
+    )
+
+
+def _load_medmnist_bundle(
+    data_cfg: dict[str, Any],
+    train_transform: transforms.Compose,
+    eval_transform: transforms.Compose,
+) -> DataBundle:
+    """Load official train/val/test splits for a MedMNIST2D dataset."""
+    dataset_name = str(data_cfg["dataset_name"]).lower()
+    if dataset_name not in INFO:
+        raise ValueError(f"Unknown MedMNIST dataset '{dataset_name}'")
+
+    info = INFO[dataset_name]
+    dataset_cls = getattr(medmnist, info["python_class"])
+    data_dir = ensure_dir(data_cfg["data_dir"])
+    download = bool(data_cfg.get("download", True))
+    medmnist_size = data_cfg.get("medmnist_size", None)
+    if medmnist_size is not None:
+        medmnist_size = int(medmnist_size)
+
+    common_kwargs: dict[str, Any] = {
+        "root": str(data_dir),
+        "download": download,
+        "as_rgb": True,
+        "target_transform": _extract_scalar_label,
+    }
+    if medmnist_size is not None:
+        common_kwargs["size"] = medmnist_size
+
+    train_ds = dataset_cls(split="train", transform=train_transform, **common_kwargs)
+    val_ds = dataset_cls(split="val", transform=eval_transform, **common_kwargs)
+    test_ds = dataset_cls(split="test", transform=eval_transform, **common_kwargs)
+
+    label_map = info["label"]
+    class_names = [str(label_map[str(i)]) for i in range(len(label_map))]
+
+    batch_size = int(data_cfg.get("batch_size", 64))
+    num_workers = int(data_cfg.get("num_workers", 2))
+    pin_memory = bool(data_cfg.get("pin_memory", True))
+
+    return DataBundle(
+        train_loader=_make_dataloader(train_ds, batch_size, True, num_workers, pin_memory),
+        val_loader=_make_dataloader(val_ds, batch_size, False, num_workers, pin_memory),
+        test_loader=_make_dataloader(test_ds, batch_size, False, num_workers, pin_memory),
+        num_classes=len(class_names),
+        class_names=class_names,
+        split_sizes={"train": len(train_ds), "val": len(val_ds), "test": len(test_ds)},
+    )
+
+
+def create_dataloaders(config: dict[str, Any]) -> DataBundle:
+    """Create train, validation, and test DataLoaders from an experiment config."""
+    data_cfg = config["data"]
+    seed = int(config.get("seed", 42))
+    image_size = int(data_cfg.get("image_size", 224))
+    train_transform, eval_transform = build_transforms(
+        image_size=image_size,
+        augmentation_cfg=data_cfg.get("augmentation"),
+    )
+
+    dataset_type = str(data_cfg["dataset_type"]).lower()
+    if dataset_type == "image_folder":
+        return _load_image_folder_bundle(
+            data_cfg=data_cfg,
+            train_transform=train_transform,
+            eval_transform=eval_transform,
+            seed=seed,
+        )
+    if dataset_type == "medmnist":
+        return _load_medmnist_bundle(
+            data_cfg=data_cfg,
+            train_transform=train_transform,
+            eval_transform=eval_transform,
+        )
+    raise ValueError(f"Unsupported dataset_type '{dataset_type}'")
