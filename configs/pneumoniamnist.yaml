@@ -24,7 +24,7 @@ model:
   freeze_backbone: false
 
 training:
-  epochs: 20
+  epochs: 1
   learning_rate: 0.0003
   weight_decay: 0.0001
   optimizer: adam

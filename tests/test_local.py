@@ -117,6 +117,18 @@ def test_image_folder_loader_and_stratified_split(tmp_path: Path) -> None:
     assert np.array_equal(te1, te2)
 
 
+def test_stratified_split_handles_tiny_classes() -> None:
+    # Classes with 1..6 and 20 samples should split cleanly with a warning
+    targets = [0] * 1 + [1] * 2 + [2] * 3 + [3] * 4 + [4] * 5 + [5] * 6 + [6] * 20
+    with pytest.warns(UserWarning, match="small class"):
+        tr, va, te = stratified_train_val_test_split(targets, seed=42)
+    all_assigned = np.sort(np.concatenate([tr, va, te]))
+    assert np.array_equal(all_assigned, np.arange(len(targets)))
+    assert len(np.intersect1d(tr, va)) == 0
+    assert len(np.intersect1d(tr, te)) == 0
+    assert len(np.intersect1d(va, te)) == 0
+
+
 def test_medmnist_loader_mocked_no_download(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     class DummyMedMNIST(torch.utils.data.Dataset):
         def __init__(self, split, transform=None, target_transform=None, download=False, as_rgb=False, root="", size=None):
@@ -142,8 +154,10 @@ def test_medmnist_loader_mocked_no_download(monkeypatch: pytest.MonkeyPatch, tmp
 
     assert _extract_scalar_label(np.array([1])) == 1
 
+    medmnist_dir = tmp_path / "medmnist"
+    medmnist_dir.mkdir(parents=True, exist_ok=True)
     cfg = load_config(PROJECT_ROOT / "configs" / "pneumoniamnist.yaml")
-    cfg["data"]["data_dir"] = str(tmp_path / "medmnist")
+    cfg["data"]["data_dir"] = str(medmnist_dir)
     cfg["data"]["download"] = False
     cfg["data"]["image_size"] = 32
     cfg["data"]["batch_size"] = 4

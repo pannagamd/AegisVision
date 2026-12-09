@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import time
 from pathlib import Path
 from typing import Any
@@ -16,12 +17,31 @@ from src.models.resnet import build_resnet18
 from src.utils import ensure_dir, get_device, load_config, save_json, set_seed, validate_config
 
 
+def _create_grad_scaler(use_amp: bool) -> Any:
+    """Create a GradScaler compatible across PyTorch 2.x versions."""
+    if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+        try:
+            return torch.amp.GradScaler("cuda", enabled=use_amp)
+        except TypeError:
+            pass
+    return torch.cuda.amp.GradScaler(enabled=use_amp)
+
+
+def _autocast_ctx(device: torch.device, use_amp: bool) -> Any:
+    """Return an AMP autocast context manager compatible across PyTorch versions."""
+    if not use_amp:
+        return contextlib.nullcontext()
+    if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
+        return torch.amp.autocast(device_type=device.type, enabled=True)
+    return torch.cuda.amp.autocast(enabled=True)
+
+
 def _train_one_epoch(
     model: nn.Module,
     dataloader: DataLoader,
     criterion: nn.Module,
     optimizer: torch.optim.Optimizer,
-    scaler: torch.amp.GradScaler,
+    scaler: Any,
     device: torch.device,
     use_amp: bool,
 ) -> tuple[float, float]:
@@ -36,7 +56,7 @@ def _train_one_epoch(
         targets = targets.to(device, non_blocking=True)
 
         optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+        with _autocast_ctx(device, use_amp):
             logits = model(images)
             loss = criterion(logits, targets)
 
@@ -73,7 +93,7 @@ def _validate_one_epoch(
         images = images.to(device, non_blocking=True)
         targets = targets.to(device, non_blocking=True)
 
-        with torch.amp.autocast(device_type=device.type, enabled=use_amp):
+        with _autocast_ctx(device, use_amp):
             logits = model(images)
             loss = criterion(logits, targets)
 
@@ -143,7 +163,7 @@ def train_model(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(epochs, 1), eta_min=eta_min
     )
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler = _create_grad_scaler(use_amp)
 
     exp_name = config.get("experiment_name", "experiment")
     checkpoint_dir = ensure_dir(train_cfg.get("checkpoint_dir", "models/checkpoints"))

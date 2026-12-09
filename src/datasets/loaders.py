@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
+import warnings
 
 import medmnist
 import numpy as np
@@ -106,7 +107,12 @@ def stratified_train_val_test_split(
     test_ratio: float = 0.15,
     seed: int = 42,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Perform reproducible stratified 70:15:15 train/validation/test splitting."""
+    """Perform reproducible stratified 70:15:15 train/validation/test splitting.
+
+    Classes too small for two-stage scikit-learn stratification (e.g. fewer than
+    5 samples under a 70:15:15 split) are distributed per-class with a warning
+    instead of raising a ValueError.
+    """
     total_ratio = train_ratio + val_ratio + test_ratio
     if not np.isclose(total_ratio, 1.0, atol=1e-4):
         raise ValueError(f"Split ratios must sum to 1.0, got {total_ratio:.4f}")
@@ -115,23 +121,89 @@ def stratified_train_val_test_split(
 
     targets_arr = np.asarray(targets, dtype=np.int64)
     all_indices = np.arange(len(targets_arr))
+    rng = np.random.default_rng(seed)
 
-    train_idx, temp_idx, _, temp_targets = train_test_split(
-        all_indices,
-        targets_arr,
-        train_size=train_ratio,
-        stratify=targets_arr,
-        random_state=seed,
-    )
+    # A class needs at least 1 train sample and at least 2 samples in (val + test)
+    # after proportional allocation so both val and test receive >= 1 sample.
+    unique_classes, counts = np.unique(targets_arr, return_counts=True)
+    small_classes: set[int] = set()
+    for cls, count in zip(unique_classes, counts):
+        n_train_est = int(np.ceil(count * train_ratio))
+        n_temp_est = int(count) - n_train_est
+        if count < 3 or n_train_est < 1 or n_temp_est < 2:
+            small_classes.add(int(cls))
 
-    val_fraction_of_temp = val_ratio / (val_ratio + test_ratio)
-    val_idx, test_idx = train_test_split(
-        temp_idx,
-        train_size=val_fraction_of_temp,
-        stratify=temp_targets,
-        random_state=seed,
-    )
-    return train_idx, val_idx, test_idx
+    train_parts: list[np.ndarray] = []
+    val_parts: list[np.ndarray] = []
+    test_parts: list[np.ndarray] = []
+
+    if small_classes:
+        warnings.warn(
+            f"Found {len(small_classes)} small class(es) {sorted(small_classes)} with too few "
+            "samples for full two-stage stratification; splitting them per-class.",
+            UserWarning,
+            stacklevel=2,
+        )
+        for cls in sorted(small_classes):
+            cls_idx = all_indices[targets_arr == cls].copy()
+            rng.shuffle(cls_idx)
+            n = len(cls_idx)
+            if n == 1:
+                train_parts.append(cls_idx)
+            elif n == 2:
+                train_parts.append(cls_idx[:1])
+                val_parts.append(cls_idx[1:])
+            else:
+                n_val = max(1, int(round(n * val_ratio)))
+                n_test = max(1, int(round(n * test_ratio)))
+                if n_val + n_test >= n:
+                    n_val = 1
+                    n_test = 1
+                n_train = n - n_val - n_test
+                train_parts.append(cls_idx[:n_train])
+                val_parts.append(cls_idx[n_train : n_train + n_val])
+                test_parts.append(cls_idx[n_train + n_val :])
+
+    normal_mask = ~np.isin(targets_arr, list(small_classes))
+    if np.any(normal_mask):
+        normal_indices = all_indices[normal_mask]
+        normal_targets = targets_arr[normal_mask]
+
+        train_idx, temp_idx, _, temp_targets = train_test_split(
+            normal_indices,
+            normal_targets,
+            train_size=train_ratio,
+            stratify=normal_targets,
+            random_state=seed,
+        )
+
+        val_fraction_of_temp = val_ratio / (val_ratio + test_ratio)
+        _, temp_counts = np.unique(temp_targets, return_counts=True)
+        if np.min(temp_counts) >= 2:
+            val_idx, test_idx = train_test_split(
+                temp_idx,
+                train_size=val_fraction_of_temp,
+                stratify=temp_targets,
+                random_state=seed,
+            )
+        else:
+            val_idx, test_idx = train_test_split(
+                temp_idx,
+                train_size=val_fraction_of_temp,
+                random_state=seed,
+            )
+        train_parts.append(train_idx)
+        val_parts.append(val_idx)
+        test_parts.append(test_idx)
+
+    final_train = np.concatenate(train_parts) if train_parts else np.array([], dtype=np.int64)
+    final_val = np.concatenate(val_parts) if val_parts else np.array([], dtype=np.int64)
+    final_test = np.concatenate(test_parts) if test_parts else np.array([], dtype=np.int64)
+
+    rng.shuffle(final_train)
+    rng.shuffle(final_val)
+    rng.shuffle(final_test)
+    return final_train, final_val, final_test
 
 
 def _make_dataloader(
@@ -206,8 +278,12 @@ def _load_medmnist_bundle(
 
     info = INFO[dataset_name]
     dataset_cls = getattr(medmnist, info["python_class"])
-    data_dir = ensure_dir(data_cfg["data_dir"])
     download = bool(data_cfg.get("download", True))
+    data_dir = Path(data_cfg["data_dir"])
+    if download:
+        ensure_dir(data_dir)
+    elif not data_dir.is_dir():
+        raise FileNotFoundError(f"MedMNIST dataset directory not found: {data_dir}")
     medmnist_size = data_cfg.get("medmnist_size", None)
     if medmnist_size is not None:
         medmnist_size = int(medmnist_size)
