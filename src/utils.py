@@ -41,8 +41,11 @@ def validate_config(config: dict[str, Any]) -> None:
             raise ValueError(f"Config missing required section: '{section}'")
 
     data_cfg = config["data"]
-    if "dataset_type" not in data_cfg or data_cfg["dataset_type"] not in {"image_folder", "medmnist"}:
-        raise ValueError("data.dataset_type must be 'image_folder' or 'medmnist'")
+    valid_types = {"image_folder", "train_test_image_folder", "medmnist"}
+    if "dataset_type" not in data_cfg or data_cfg["dataset_type"] not in valid_types:
+        raise ValueError(
+            "data.dataset_type must be 'image_folder', 'train_test_image_folder', or 'medmnist'"
+        )
     if not data_cfg.get("data_dir"):
         raise ValueError("data.data_dir must be a non-empty path")
     if int(data_cfg.get("image_size", 0)) <= 0:
@@ -55,6 +58,11 @@ def validate_config(config: dict[str, Any]) -> None:
         total = float(ratios.get("train", 0)) + float(ratios.get("val", 0)) + float(ratios.get("test", 0))
         if not np.isclose(total, 1.0, atol=1e-4):
             raise ValueError(f"data.split_ratios must sum to 1.0, got {total}")
+
+    if data_cfg["dataset_type"] == "train_test_image_folder" and "val_ratio" in data_cfg:
+        val_ratio = float(data_cfg["val_ratio"])
+        if not (0.0 < val_ratio < 1.0):
+            raise ValueError(f"data.val_ratio must be strictly between 0 and 1, got {val_ratio}")
 
     attack_cfg = config["attack"]
     epsilons = attack_cfg.get("epsilons", [])

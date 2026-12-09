@@ -206,6 +206,71 @@ def stratified_train_val_test_split(
     return final_train, final_val, final_test
 
 
+def stratified_train_val_split(
+    targets: Sequence[int],
+    val_ratio: float = 0.15,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Perform a reproducible stratified train/validation split (e.g. 85:15).
+
+    Small classes that cannot supply at least one sample to both splits under
+    scikit-learn stratification are split per-class with a warning.
+    """
+    if not (0.0 < val_ratio < 1.0):
+        raise ValueError(f"val_ratio must be strictly between 0 and 1, got {val_ratio}")
+
+    targets_arr = np.asarray(targets, dtype=np.int64)
+    all_indices = np.arange(len(targets_arr))
+    rng = np.random.default_rng(seed)
+
+    unique_classes, counts = np.unique(targets_arr, return_counts=True)
+    small_classes: set[int] = set()
+    for cls, count in zip(unique_classes, counts):
+        if count < 2 or int(np.floor(count * val_ratio)) < 1:
+            small_classes.add(int(cls))
+
+    train_parts: list[np.ndarray] = []
+    val_parts: list[np.ndarray] = []
+
+    if small_classes:
+        warnings.warn(
+            f"Found {len(small_classes)} small class(es) {sorted(small_classes)} with too few "
+            "samples for stratified train/val splitting; splitting them per-class.",
+            UserWarning,
+            stacklevel=2,
+        )
+        for cls in sorted(small_classes):
+            cls_idx = all_indices[targets_arr == cls].copy()
+            rng.shuffle(cls_idx)
+            if len(cls_idx) == 1:
+                train_parts.append(cls_idx)
+            else:
+                n_val = max(1, int(round(len(cls_idx) * val_ratio)))
+                if n_val >= len(cls_idx):
+                    n_val = len(cls_idx) - 1
+                train_parts.append(cls_idx[:-n_val])
+                val_parts.append(cls_idx[-n_val:])
+
+    normal_mask = ~np.isin(targets_arr, list(small_classes))
+    if np.any(normal_mask):
+        normal_indices = all_indices[normal_mask]
+        normal_targets = targets_arr[normal_mask]
+        train_idx, val_idx = train_test_split(
+            normal_indices,
+            test_size=val_ratio,
+            stratify=normal_targets,
+            random_state=seed,
+        )
+        train_parts.append(train_idx)
+        val_parts.append(val_idx)
+
+    final_train = np.concatenate(train_parts) if train_parts else np.array([], dtype=np.int64)
+    final_val = np.concatenate(val_parts) if val_parts else np.array([], dtype=np.int64)
+    rng.shuffle(final_train)
+    rng.shuffle(final_val)
+    return final_train, final_val
+
+
 def _make_dataloader(
     dataset: Dataset,
     batch_size: int,
@@ -262,6 +327,83 @@ def _load_image_folder_bundle(
         test_loader=_make_dataloader(test_ds, batch_size, False, num_workers, pin_memory),
         num_classes=len(base_dataset.classes),
         class_names=list(base_dataset.classes),
+        split_sizes={"train": len(train_ds), "val": len(val_ds), "test": len(test_ds)},
+    )
+
+
+def _load_train_test_image_folder_bundle(
+    data_cfg: dict[str, Any],
+    train_transform: transforms.Compose,
+    eval_transform: transforms.Compose,
+    seed: int,
+) -> DataBundle:
+    """Load an official train/test class-per-folder dataset (e.g. Indian Traffic Signs).
+
+    Only ``<data_dir>/train`` is split into training and validation subsets
+    (default 85% train / 15% validation). ``<data_dir>/test`` is reserved
+    strictly for final test evaluation.
+    """
+    data_dir = Path(data_cfg["data_dir"])
+    train_dir = data_dir / "train"
+    test_dir = data_dir / "test"
+
+    if not train_dir.is_dir():
+        raise FileNotFoundError(f"Official train directory not found: {train_dir}")
+    if not test_dir.is_dir():
+        raise FileNotFoundError(f"Official test directory not found: {test_dir}")
+
+    train_base = ImageFolder(root=str(train_dir))
+    test_base = ImageFolder(root=str(test_dir))
+    if len(train_base) == 0:
+        raise ValueError(f"No images found in official train directory: {train_dir}")
+    if len(test_base) == 0:
+        raise ValueError(f"No images found in official test directory: {test_dir}")
+
+    train_classes = set(train_base.classes)
+    test_classes = set(test_base.classes)
+    if train_classes != test_classes:
+        missing_in_test = sorted(train_classes - test_classes)
+        extra_in_test = sorted(test_classes - train_classes)
+        raise ValueError(
+            "Train and test directories do not contain the same classes. "
+            f"Missing in test: {missing_in_test}; extra in test: {extra_in_test}"
+        )
+
+    if train_base.class_to_idx != test_base.class_to_idx:
+        raise ValueError("Class-to-index mismatch between train and test ImageFolder mappings")
+
+    expected_num_classes = data_cfg.get("num_classes")
+    if expected_num_classes is not None and len(train_base.classes) != int(expected_num_classes):
+        raise ValueError(
+            f"Expected {int(expected_num_classes)} classes in train and test, "
+            f"but found {len(train_base.classes)}"
+        )
+
+    val_ratio = float(data_cfg.get("val_ratio", 0.15))
+    train_idx, val_idx = stratified_train_val_split(
+        targets=train_base.targets,
+        val_ratio=val_ratio,
+        seed=seed,
+    )
+
+    train_ds = TransformSubset(train_base, train_idx, transform=train_transform)
+    val_ds = TransformSubset(train_base, val_idx, transform=eval_transform)
+    test_ds = TransformSubset(
+        test_base,
+        list(range(len(test_base))),
+        transform=eval_transform,
+    )
+
+    batch_size = int(data_cfg.get("batch_size", 64))
+    num_workers = int(data_cfg.get("num_workers", 2))
+    pin_memory = bool(data_cfg.get("pin_memory", True))
+
+    return DataBundle(
+        train_loader=_make_dataloader(train_ds, batch_size, True, num_workers, pin_memory),
+        val_loader=_make_dataloader(val_ds, batch_size, False, num_workers, pin_memory),
+        test_loader=_make_dataloader(test_ds, batch_size, False, num_workers, pin_memory),
+        num_classes=len(train_base.classes),
+        class_names=list(train_base.classes),
         split_sizes={"train": len(train_ds), "val": len(val_ds), "test": len(test_ds)},
     )
 
@@ -331,6 +473,13 @@ def create_dataloaders(config: dict[str, Any]) -> DataBundle:
     dataset_type = str(data_cfg["dataset_type"]).lower()
     if dataset_type == "image_folder":
         return _load_image_folder_bundle(
+            data_cfg=data_cfg,
+            train_transform=train_transform,
+            eval_transform=eval_transform,
+            seed=seed,
+        )
+    if dataset_type == "train_test_image_folder":
+        return _load_train_test_image_folder_bundle(
             data_cfg=data_cfg,
             train_transform=train_transform,
             eval_transform=eval_transform,

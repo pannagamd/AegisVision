@@ -1,17 +1,14 @@
-# Road Signs (class-per-folder image dataset) configuration
+# Indian Traffic Sign dataset (official train/test folders) configuration
 experiment_name: roadsigns_resnet18
 seed: 42
 
 data:
-  dataset_type: image_folder
+  dataset_type: train_test_image_folder
   dataset_name: roadsigns
-  data_dir: data/raw/roadsigns # Override on Kaggle via --data-dir (e.g. /kaggle/input/...)
+  data_dir: data/raw/roadsigns/Dataset # Override on Kaggle via --data-dir (e.g. /kaggle/input/...)
   image_size: 224
-  num_classes: 43
-  split_ratios:
-    train: 0.70
-    val: 0.15
-    test: 0.15
+  num_classes: 85
+  val_ratio: 0.15 # Splits official train/ into 85% train and 15% val; test/ stays untouched
   batch_size: 64
   num_workers: 2
   pin_memory: true

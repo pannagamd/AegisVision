@@ -92,6 +92,7 @@ def test_build_resnet18_from_config() -> None:
 def test_image_folder_loader_and_stratified_split(tmp_path: Path) -> None:
     data_dir = _create_synthetic_image_folder(tmp_path / "roadsigns", num_classes=3, per_class=20)
     cfg = load_config(PROJECT_ROOT / "configs" / "roadsigns.yaml")
+    cfg["data"]["dataset_type"] = "image_folder"
     cfg["data"]["data_dir"] = str(data_dir)
     cfg["data"]["image_size"] = 32
     cfg["data"]["batch_size"] = 8
@@ -127,6 +128,62 @@ def test_stratified_split_handles_tiny_classes() -> None:
     assert len(np.intersect1d(tr, va)) == 0
     assert len(np.intersect1d(tr, te)) == 0
     assert len(np.intersect1d(va, te)) == 0
+
+
+def test_train_test_image_folder_loader(tmp_path: Path) -> None:
+    dataset_root = tmp_path / "Dataset"
+    _create_synthetic_image_folder(dataset_root / "train", num_classes=3, per_class=20)
+    _create_synthetic_image_folder(dataset_root / "test", num_classes=3, per_class=5)
+
+    cfg = load_config(PROJECT_ROOT / "configs" / "roadsigns.yaml")
+    assert cfg["data"]["dataset_type"] == "train_test_image_folder"
+    assert cfg["data"]["num_classes"] == 85
+
+    # Default num_classes=85 should reject a 3-class dataset
+    cfg["data"]["data_dir"] = str(dataset_root)
+    with pytest.raises(ValueError, match="Expected 85 classes"):
+        create_dataloaders(cfg)
+
+    cfg["data"]["num_classes"] = 3
+    cfg["data"]["image_size"] = 32
+    cfg["data"]["batch_size"] = 8
+    cfg["data"]["num_workers"] = 0
+    cfg["data"]["pin_memory"] = False
+
+    bundle1 = create_dataloaders(cfg)
+    bundle2 = create_dataloaders(cfg)
+    assert bundle1.num_classes == 3
+    assert bundle1.class_names == ["class_0", "class_1", "class_2"]
+    assert bundle1.split_sizes == {"train": 51, "val": 9, "test": 15}
+
+    # Verify reproducibility of train/val split from official train folder
+    assert bundle1.train_loader.dataset.indices == bundle2.train_loader.dataset.indices
+    assert bundle1.val_loader.dataset.indices == bundle2.val_loader.dataset.indices
+
+    # Verify official test images are never present in train or val
+    train_paths = {
+        Path(bundle1.train_loader.dataset.base_dataset.samples[i][0])
+        for i in bundle1.train_loader.dataset.indices
+    }
+    val_paths = {
+        Path(bundle1.val_loader.dataset.base_dataset.samples[i][0])
+        for i in bundle1.val_loader.dataset.indices
+    }
+    test_paths = {
+        Path(bundle1.test_loader.dataset.base_dataset.samples[i][0])
+        for i in bundle1.test_loader.dataset.indices
+    }
+    assert all(p.parts[-3] == "train" for p in train_paths | val_paths)
+    assert all(p.parts[-3] == "test" for p in test_paths)
+    assert train_paths.isdisjoint(test_paths)
+    assert val_paths.isdisjoint(test_paths)
+
+    # Verify mismatch between train and test classes raises ValueError
+    extra_cls_dir = dataset_root / "test" / "class_extra"
+    extra_cls_dir.mkdir(parents=True)
+    Image.fromarray(np.zeros((32, 32, 3), dtype=np.uint8), mode="RGB").save(extra_cls_dir / "x.png")
+    with pytest.raises(ValueError, match="do not contain the same classes"):
+        create_dataloaders(cfg)
 
 
 def test_medmnist_loader_mocked_no_download(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -260,6 +317,7 @@ def test_training_pipeline_smoke_cpu(tmp_path: Path) -> None:
     data_dir = _create_synthetic_image_folder(tmp_path / "tiny_data", num_classes=2, per_class=10)
     cfg = load_config(PROJECT_ROOT / "configs" / "roadsigns.yaml")
     cfg["experiment_name"] = "smoke_test"
+    cfg["data"]["dataset_type"] = "image_folder"
     cfg["data"]["data_dir"] = str(data_dir)
     cfg["data"]["image_size"] = 32
     cfg["data"]["batch_size"] = 4
