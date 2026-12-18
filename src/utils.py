@@ -64,6 +64,10 @@ def validate_config(config: dict[str, Any]) -> None:
         if not (0.0 < val_ratio < 1.0):
             raise ValueError(f"data.val_ratio must be strictly between 0 and 1, got {val_ratio}")
 
+    if "manifest_path" in data_cfg and data_cfg["manifest_path"] is not None:
+        if not str(data_cfg["manifest_path"]).strip():
+            raise ValueError("data.manifest_path must be a non-empty path when provided")
+
     attack_cfg = config["attack"]
     epsilons = attack_cfg.get("epsilons", [])
     if not isinstance(epsilons, list) or len(epsilons) == 0:

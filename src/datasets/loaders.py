@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import json
 from pathlib import Path
+import random
 from typing import Any, Sequence
 import warnings
 
@@ -30,6 +32,8 @@ class DataBundle:
     num_classes: int
     class_names: list[str]
     split_sizes: dict[str, int]
+    class_to_idx: dict[str, int] = field(default_factory=dict)
+    class_counts: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 def _to_rgb(image: Image.Image) -> Image.Image:
@@ -271,21 +275,73 @@ def stratified_train_val_split(
     return final_train, final_val
 
 
+class ManifestDataset(Dataset):
+    """Dataset backed by a persisted split manifest JSON with relative paths."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        entries: Sequence[dict[str, Any]],
+        transform: transforms.Compose | None = None,
+    ) -> None:
+        self.data_dir = Path(data_dir)
+        self.entries = list(entries)
+        self.transform = transform
+        self.samples: list[tuple[Path, int]] = []
+        for entry in self.entries:
+            img_path = self.data_dir / Path(entry["rel_path"])
+            if not img_path.is_file():
+                raise FileNotFoundError(f"Manifest image not found: {img_path}")
+            self.samples.append((img_path, int(entry["class_idx"])))
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, int]:
+        path, target = self.samples[idx]
+        with Image.open(path) as img:
+            image = _to_rgb(img)
+        if self.transform is not None:
+            image = self.transform(image)
+        return image, target
+
+
+def _compute_class_counts(targets: Sequence[int], class_names: Sequence[str]) -> dict[str, int]:
+    """Count samples per class name in deterministic class-index order."""
+    counts = {name: 0 for name in class_names}
+    for t in targets:
+        name = class_names[int(t)]
+        counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def _seed_worker(worker_id: int) -> None:
+    """Seed NumPy and Python stdlib RNGs inside each DataLoader worker."""
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
 def _make_dataloader(
     dataset: Dataset,
     batch_size: int,
     shuffle: bool,
     num_workers: int,
     pin_memory: bool,
+    seed: int = 42,
 ) -> DataLoader:
-    """Create a DataLoader with consistent configuration."""
+    """Create a DataLoader with deterministic generator and worker seeding."""
     effective_pin_memory = bool(pin_memory and torch.cuda.is_available())
+    generator = torch.Generator()
+    generator.manual_seed(int(seed))
     return DataLoader(
         dataset,
         batch_size=batch_size,
         shuffle=shuffle,
         num_workers=num_workers,
         pin_memory=effective_pin_memory,
+        worker_init_fn=_seed_worker,
+        generator=generator,
     )
 
 
@@ -322,12 +378,18 @@ def _load_image_folder_bundle(
     pin_memory = bool(data_cfg.get("pin_memory", True))
 
     return DataBundle(
-        train_loader=_make_dataloader(train_ds, batch_size, True, num_workers, pin_memory),
-        val_loader=_make_dataloader(val_ds, batch_size, False, num_workers, pin_memory),
-        test_loader=_make_dataloader(test_ds, batch_size, False, num_workers, pin_memory),
+        train_loader=_make_dataloader(train_ds, batch_size, True, num_workers, pin_memory, seed),
+        val_loader=_make_dataloader(val_ds, batch_size, False, num_workers, pin_memory, seed),
+        test_loader=_make_dataloader(test_ds, batch_size, False, num_workers, pin_memory, seed),
         num_classes=len(base_dataset.classes),
         class_names=list(base_dataset.classes),
         split_sizes={"train": len(train_ds), "val": len(val_ds), "test": len(test_ds)},
+        class_to_idx={str(k): int(v) for k, v in base_dataset.class_to_idx.items()},
+        class_counts={
+            "train": _compute_class_counts([base_dataset.targets[int(i)] for i in train_idx], base_dataset.classes),
+            "val": _compute_class_counts([base_dataset.targets[int(i)] for i in val_idx], base_dataset.classes),
+            "test": _compute_class_counts([base_dataset.targets[int(i)] for i in test_idx], base_dataset.classes),
+        },
     )
 
 
@@ -399,12 +461,81 @@ def _load_train_test_image_folder_bundle(
     pin_memory = bool(data_cfg.get("pin_memory", True))
 
     return DataBundle(
-        train_loader=_make_dataloader(train_ds, batch_size, True, num_workers, pin_memory),
-        val_loader=_make_dataloader(val_ds, batch_size, False, num_workers, pin_memory),
-        test_loader=_make_dataloader(test_ds, batch_size, False, num_workers, pin_memory),
+        train_loader=_make_dataloader(train_ds, batch_size, True, num_workers, pin_memory, seed),
+        val_loader=_make_dataloader(val_ds, batch_size, False, num_workers, pin_memory, seed),
+        test_loader=_make_dataloader(test_ds, batch_size, False, num_workers, pin_memory, seed),
         num_classes=len(train_base.classes),
         class_names=list(train_base.classes),
         split_sizes={"train": len(train_ds), "val": len(val_ds), "test": len(test_ds)},
+        class_to_idx={str(k): int(v) for k, v in train_base.class_to_idx.items()},
+        class_counts={
+            "train": _compute_class_counts([train_base.targets[int(i)] for i in train_idx], train_base.classes),
+            "val": _compute_class_counts([train_base.targets[int(i)] for i in val_idx], train_base.classes),
+            "test": _compute_class_counts(test_base.targets, train_base.classes),
+        },
+    )
+
+
+def _load_manifest_bundle(
+    data_cfg: dict[str, Any],
+    train_transform: transforms.Compose,
+    eval_transform: transforms.Compose,
+    seed: int,
+) -> DataBundle:
+    """Load train/val/test splits from a persisted split manifest JSON."""
+    manifest_path = Path(data_cfg["manifest_path"])
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Split manifest not found: {manifest_path}")
+
+    with manifest_path.open("r", encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    if "schema_version" not in manifest or "splits" not in manifest:
+        raise ValueError(f"Invalid manifest format in {manifest_path}")
+
+    splits = manifest["splits"]
+    for split_name in ("train", "val", "test"):
+        if split_name not in splits:
+            raise ValueError(f"Manifest missing required split '{split_name}'")
+
+    seen: dict[str, str] = {}
+    for split_name in ("train", "val", "test"):
+        for entry in splits[split_name]:
+            rel_path = entry["rel_path"]
+            if rel_path in seen:
+                raise ValueError(
+                    f"Manifest leakage: '{rel_path}' appears in both '{seen[rel_path]}' and '{split_name}'"
+                )
+            seen[rel_path] = split_name
+
+    num_classes = int(manifest["num_classes"])
+    expected_num_classes = data_cfg.get("num_classes")
+    if expected_num_classes is not None and num_classes != int(expected_num_classes):
+        raise ValueError(
+            f"Manifest num_classes={num_classes} does not match config num_classes={int(expected_num_classes)}"
+        )
+
+    class_names = list(manifest["class_names"])
+    class_to_idx = {str(k): int(v) for k, v in manifest["class_to_idx"].items()}
+    data_dir = Path(data_cfg["data_dir"])
+
+    train_ds = ManifestDataset(data_dir=data_dir, entries=splits["train"], transform=train_transform)
+    val_ds = ManifestDataset(data_dir=data_dir, entries=splits["val"], transform=eval_transform)
+    test_ds = ManifestDataset(data_dir=data_dir, entries=splits["test"], transform=eval_transform)
+
+    batch_size = int(data_cfg.get("batch_size", 64))
+    num_workers = int(data_cfg.get("num_workers", 2))
+    pin_memory = bool(data_cfg.get("pin_memory", True))
+
+    return DataBundle(
+        train_loader=_make_dataloader(train_ds, batch_size, True, num_workers, pin_memory, seed),
+        val_loader=_make_dataloader(val_ds, batch_size, False, num_workers, pin_memory, seed),
+        test_loader=_make_dataloader(test_ds, batch_size, False, num_workers, pin_memory, seed),
+        num_classes=num_classes,
+        class_names=class_names,
+        split_sizes={"train": len(train_ds), "val": len(val_ds), "test": len(test_ds)},
+        class_to_idx=class_to_idx,
+        class_counts=manifest.get("class_counts", {}),
     )
 
 
@@ -457,6 +588,7 @@ def _load_medmnist_bundle(
         num_classes=len(class_names),
         class_names=class_names,
         split_sizes={"train": len(train_ds), "val": len(val_ds), "test": len(test_ds)},
+        class_to_idx={name: idx for idx, name in enumerate(class_names)},
     )
 
 
@@ -469,6 +601,14 @@ def create_dataloaders(config: dict[str, Any]) -> DataBundle:
         image_size=image_size,
         augmentation_cfg=data_cfg.get("augmentation"),
     )
+
+    if data_cfg.get("manifest_path"):
+        return _load_manifest_bundle(
+            data_cfg=data_cfg,
+            train_transform=train_transform,
+            eval_transform=eval_transform,
+            seed=seed,
+        )
 
     dataset_type = str(data_cfg["dataset_type"]).lower()
     if dataset_type == "image_folder":

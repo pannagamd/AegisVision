@@ -25,6 +25,7 @@ from src.datasets.loaders import (
     create_dataloaders,
     stratified_train_val_test_split,
 )
+from src.datasets.prepare_roadsigns import compute_sha256, prepare_roadsigns_dataset
 from src.evaluation.evaluate import (
     compute_classification_metrics,
     evaluate_model,
@@ -367,3 +368,115 @@ def test_training_pipeline_smoke_cpu(tmp_path: Path) -> None:
     assert log_file.is_file()
     loaded_log = json.loads(log_file.read_text(encoding="utf-8"))
     assert len(loaded_log["history"]) == 1
+
+
+def _snapshot_tree(root: Path) -> dict[str, str]:
+    """Return {relative_posix_path: sha256} for every file under root."""
+    return {
+        p.relative_to(root).as_posix(): compute_sha256(p)
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+def test_roadsigns_audit_duplicates_conflicts_leakage_and_manifest(tmp_path: Path) -> None:
+    dataset_root = tmp_path / "Dataset"
+    _create_synthetic_image_folder(dataset_root / "train", num_classes=3, per_class=10)
+    _create_synthetic_image_folder(dataset_root / "test", num_classes=3, per_class=4)
+
+    # 1. Exact duplicate within train (same class)
+    src_img = dataset_root / "train" / "class_0" / "img_000.png"
+    (dataset_root / "train" / "class_0" / "dup_exact.png").write_bytes(src_img.read_bytes())
+
+    # 2. Exact duplicate with conflicting label in train (class_0 -> class_1)
+    (dataset_root / "train" / "class_1" / "dup_conflict.png").write_bytes(src_img.read_bytes())
+
+    # 3. Exact train/test leakage (train class_2 image copied into test class_2)
+    leak_src = dataset_root / "train" / "class_2" / "img_001.png"
+    (dataset_root / "test" / "class_2" / "dup_leak.png").write_bytes(leak_src.read_bytes())
+
+    # 4. Near-duplicate across train (class_0) and test (class_1) -> near-dup + leakage + conflict
+    base_arr = np.full((32, 32, 3), 120, dtype=np.uint8)
+    base_arr[:, 16:] = 200
+    near_a = Image.fromarray(base_arr, mode="RGB")
+    near_b_arr = base_arr.copy()
+    near_b_arr[0, 0, 0] = 121  # 1-pixel tweak: different SHA-256, identical dHash
+    near_b = Image.fromarray(near_b_arr, mode="RGB")
+    near_a.save(dataset_root / "train" / "class_0" / "near_a.png")
+    near_b.save(dataset_root / "test" / "class_1" / "near_b.png")
+
+    before_snapshot = _snapshot_tree(dataset_root)
+
+    manifest_path = tmp_path / "out" / "manifest.json"
+    audit_path = tmp_path / "out" / "audit.json"
+    audit1, manifest1 = prepare_roadsigns_dataset(
+        data_dir=dataset_root,
+        val_ratio=0.15,
+        seed=42,
+        expected_num_classes=3,
+        hamming_threshold=5,
+        manifest_out=manifest_path,
+        audit_out=audit_path,
+    )
+    assert manifest1 is not None
+    assert manifest_path.is_file() and audit_path.is_file()
+
+    # Source dataset must remain 100% untouched (no deletion, move, or modification)
+    after_snapshot = _snapshot_tree(dataset_root)
+    assert before_snapshot == after_snapshot
+
+    summary = audit1["summary"]
+    assert audit1["auto_excluded"] is False
+    assert summary["exact_duplicate_groups"] >= 2
+    assert summary["exact_conflicting_label_groups"] >= 1
+    assert summary["exact_train_test_leakage_groups"] >= 1
+    assert summary["near_duplicate_pairs"] >= 1
+    assert summary["near_train_test_leakage_pairs"] >= 1
+    assert summary["near_conflicting_label_pairs"] >= 1
+
+    # Manifest schema & disjoint splits & official test preservation
+    assert manifest1["schema_version"] == "1.0"
+    assert manifest1["num_classes"] == 3
+    assert manifest1["class_to_idx"] == {"class_0": 0, "class_1": 1, "class_2": 2}
+    train_paths = {e["rel_path"] for e in manifest1["splits"]["train"]}
+    val_paths = {e["rel_path"] for e in manifest1["splits"]["val"]}
+    test_paths = {e["rel_path"] for e in manifest1["splits"]["test"]}
+    assert train_paths.isdisjoint(val_paths)
+    assert train_paths.isdisjoint(test_paths)
+    assert val_paths.isdisjoint(test_paths)
+    assert all(p.startswith("test/") for p in test_paths)
+    assert len(test_paths) == 14  # 3*4 + dup_leak + near_b
+
+    # Deterministic split reproduction across repeated runs
+    _, manifest2 = prepare_roadsigns_dataset(
+        data_dir=dataset_root,
+        val_ratio=0.15,
+        seed=42,
+        expected_num_classes=3,
+        hamming_threshold=5,
+        manifest_out=None,
+        audit_out=None,
+    )
+    assert manifest2 is not None
+    assert manifest1["splits"] == manifest2["splits"]
+
+    # Manifest-backed DataLoader reload & deterministic batch reproduction
+    cfg = load_config(PROJECT_ROOT / "configs" / "roadsigns.yaml")
+    cfg["data"]["data_dir"] = str(dataset_root)
+    cfg["data"]["manifest_path"] = str(manifest_path)
+    cfg["data"]["num_classes"] = 3
+    cfg["data"]["image_size"] = 32
+    cfg["data"]["batch_size"] = 8
+    cfg["data"]["num_workers"] = 0
+    cfg["data"]["pin_memory"] = False
+    validate_config(cfg)
+
+    b1 = create_dataloaders(cfg)
+    b2 = create_dataloaders(cfg)
+    assert b1.split_sizes == manifest1["split_sizes"]
+    assert b1.class_to_idx == manifest1["class_to_idx"]
+    assert b1.class_counts == manifest1["class_counts"]
+    imgs1, lbls1 = next(iter(b1.train_loader))
+    imgs2, lbls2 = next(iter(b2.train_loader))
+    assert torch.equal(lbls1, lbls2)
+    assert torch.allclose(imgs1, imgs2)
