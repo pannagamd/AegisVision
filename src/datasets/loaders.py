@@ -300,7 +300,8 @@ class ManifestDataset(Dataset):
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, int]:
         path, target = self.samples[idx]
         with Image.open(path) as img:
-            image = _to_rgb(img)
+            img.load()
+            image = _to_rgb(img).copy()
         if self.transform is not None:
             image = self.transform(image)
         return image, target
