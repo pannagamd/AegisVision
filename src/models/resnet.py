@@ -8,8 +8,7 @@ import torch
 import torch.nn as nn
 from torchvision.models import ResNet18_Weights, resnet18
 
-IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
-IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
+from src.models.normalize import IMAGENET_MEAN, IMAGENET_STD, normalize_batch
 
 
 class AegisResNet18(nn.Module):
@@ -72,13 +71,7 @@ class AegisResNet18(nn.Module):
 
     def normalize(self, x: torch.Tensor) -> torch.Tensor:
         """Normalize a batch of images in [0, 1] using ImageNet mean and std."""
-        if x.ndim != 4:
-            raise ValueError(f"Expected 4D input tensor (B, C, H, W), got shape {tuple(x.shape)}")
-        if x.shape[1] == 1:
-            x = x.repeat(1, 3, 1, 1)
-        elif x.shape[1] != 3:
-            raise ValueError(f"Expected 1 or 3 image channels, got {x.shape[1]}")
-        return (x - self.mean) / self.std
+        return normalize_batch(x, self.mean, self.std)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Normalize inputs and return raw class logits."""

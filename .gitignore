@@ -1,4 +1,4 @@
-﻿# Datasets
+# Datasets
 data/raw/
 data/processed/
 *.npz
@@ -33,6 +33,9 @@ venv/
 # Environment variables and secrets
 .env
 .env.*
+
+# Development documentation (kept local only)
+/development_docs/
 
 # Logs
 *.log

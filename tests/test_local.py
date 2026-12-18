@@ -30,6 +30,7 @@ from src.evaluation.evaluate import (
     evaluate_model,
     save_confusion_matrix_plot,
 )
+from src.models.normalize import IMAGENET_MEAN, IMAGENET_STD, Normalize, wrap_with_normalize
 from src.models.resnet import AegisResNet18, build_resnet18
 from src.training.train import train_model
 from src.utils import load_config, validate_config
@@ -80,6 +81,35 @@ def test_resnet18_cpu_init_and_forward() -> None:
     model.set_backbone_trainable(False)
     trainable_names = [n for n, p in model.named_parameters() if p.requires_grad]
     assert all("fc." in name for name in trainable_names)
+
+
+def test_normalize_wrapper_consistency_and_compat() -> None:
+    norm = Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD)
+    model = AegisResNet18(num_classes=4, pretrained=False)
+    model.eval()
+
+    # Existing checkpoint keys must remain intact for strict=True loading.
+    state_keys = set(model.state_dict().keys())
+    assert "mean" in state_keys
+    assert "std" in state_keys
+    assert any(k.startswith("backbone.") for k in state_keys)
+
+    x_rgb = torch.rand(2, 3, 32, 32)
+    x_gray = torch.rand(2, 1, 32, 32)
+    assert torch.allclose(norm(x_rgb), model.normalize(x_rgb))
+    assert torch.allclose(norm(x_gray), model.normalize(x_gray))
+
+    wrapped = wrap_with_normalize(model.backbone, mean=IMAGENET_MEAN, std=IMAGENET_STD)
+    wrapped.eval()
+    assert torch.allclose(wrapped(x_rgb), model(x_rgb))
+    assert torch.allclose(wrapped(x_gray), model(x_gray))
+
+    with pytest.raises(ValueError, match="Expected 4D"):
+        norm(torch.rand(3, 32, 32))
+    with pytest.raises(ValueError, match="Expected 1 or 3"):
+        norm(torch.rand(2, 4, 32, 32))
+    with pytest.raises(ValueError, match="strictly positive"):
+        Normalize(mean=(0.0, 0.0, 0.0), std=(1.0, 0.0, 1.0))
 
 
 def test_build_resnet18_from_config() -> None:
