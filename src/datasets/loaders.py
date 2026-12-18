@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import random
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 import warnings
 
 import medmnist
@@ -80,6 +81,51 @@ def build_transforms(
     return transforms.Compose(train_ops), transforms.Compose(eval_ops)
 
 
+class _IsolatedTransformRNG:
+    """Isolated per-dataset / per-worker RNG state for deterministic transforms."""
+
+    def __init__(self, seed: int | None) -> None:
+        self.seed = seed
+        self._initialized = False
+        self._torch_state: torch.Tensor | None = None
+        self._py_state: Any = None
+        self._np_state: Any = None
+
+    def _ensure_initialized(self) -> None:
+        if self._initialized or self.seed is None:
+            return
+        effective_seed = int(self.seed)
+
+        gen = torch.Generator()
+        gen.manual_seed(effective_seed)
+        self._torch_state = gen.get_state()
+        self._py_state = random.Random(effective_seed).getstate()
+        self._np_state = np.random.RandomState(effective_seed).get_state()
+        self._initialized = True
+
+    @contextlib.contextmanager
+    def activate(self) -> Iterator[None]:
+        if self.seed is None or torch.utils.data.get_worker_info() is not None:
+            yield
+            return
+        self._ensure_initialized()
+        prev_torch = torch.get_rng_state()
+        prev_py = random.getstate()
+        prev_np = np.random.get_state()
+        try:
+            torch.set_rng_state(self._torch_state)
+            random.setstate(self._py_state)
+            np.random.set_state(self._np_state)
+            yield
+        finally:
+            self._torch_state = torch.get_rng_state()
+            self._py_state = random.getstate()
+            self._np_state = np.random.get_state()
+            torch.set_rng_state(prev_torch)
+            random.setstate(prev_py)
+            np.random.set_state(prev_np)
+
+
 class TransformSubset(Dataset):
     """Subset of an ImageFolder dataset with its own split-specific transform."""
 
@@ -88,10 +134,12 @@ class TransformSubset(Dataset):
         base_dataset: ImageFolder,
         indices: Sequence[int],
         transform: transforms.Compose | None = None,
+        seed: int | None = None,
     ) -> None:
         self.base_dataset = base_dataset
         self.indices = [int(i) for i in indices]
         self.transform = transform
+        self._rng = _IsolatedTransformRNG(seed)
 
     def __len__(self) -> int:
         return len(self.indices)
@@ -100,7 +148,8 @@ class TransformSubset(Dataset):
         path, target = self.base_dataset.samples[self.indices[idx]]
         image = _to_rgb(self.base_dataset.loader(path))
         if self.transform is not None:
-            image = self.transform(image)
+            with self._rng.activate():
+                image = self.transform(image)
         return image, int(target)
 
 
@@ -283,10 +332,12 @@ class ManifestDataset(Dataset):
         data_dir: Path,
         entries: Sequence[dict[str, Any]],
         transform: transforms.Compose | None = None,
+        seed: int | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.entries = list(entries)
         self.transform = transform
+        self._rng = _IsolatedTransformRNG(seed)
         self.samples: list[tuple[Path, int]] = []
         for entry in self.entries:
             img_path = self.data_dir / Path(entry["rel_path"])
@@ -303,7 +354,8 @@ class ManifestDataset(Dataset):
             img.load()
             image = _to_rgb(img).copy()
         if self.transform is not None:
-            image = self.transform(image)
+            with self._rng.activate():
+                image = self.transform(image)
         return image, target
 
 
@@ -370,9 +422,9 @@ def _load_image_folder_bundle(
         seed=seed,
     )
 
-    train_ds = TransformSubset(base_dataset, train_idx, transform=train_transform)
-    val_ds = TransformSubset(base_dataset, val_idx, transform=eval_transform)
-    test_ds = TransformSubset(base_dataset, test_idx, transform=eval_transform)
+    train_ds = TransformSubset(base_dataset, train_idx, transform=train_transform, seed=seed)
+    val_ds = TransformSubset(base_dataset, val_idx, transform=eval_transform, seed=seed)
+    test_ds = TransformSubset(base_dataset, test_idx, transform=eval_transform, seed=seed)
 
     batch_size = int(data_cfg.get("batch_size", 64))
     num_workers = int(data_cfg.get("num_workers", 2))
@@ -449,12 +501,13 @@ def _load_train_test_image_folder_bundle(
         seed=seed,
     )
 
-    train_ds = TransformSubset(train_base, train_idx, transform=train_transform)
-    val_ds = TransformSubset(train_base, val_idx, transform=eval_transform)
+    train_ds = TransformSubset(train_base, train_idx, transform=train_transform, seed=seed)
+    val_ds = TransformSubset(train_base, val_idx, transform=eval_transform, seed=seed)
     test_ds = TransformSubset(
         test_base,
         list(range(len(test_base))),
         transform=eval_transform,
+        seed=seed,
     )
 
     batch_size = int(data_cfg.get("batch_size", 64))
@@ -520,9 +573,15 @@ def _load_manifest_bundle(
     class_to_idx = {str(k): int(v) for k, v in manifest["class_to_idx"].items()}
     data_dir = Path(data_cfg["data_dir"])
 
-    train_ds = ManifestDataset(data_dir=data_dir, entries=splits["train"], transform=train_transform)
-    val_ds = ManifestDataset(data_dir=data_dir, entries=splits["val"], transform=eval_transform)
-    test_ds = ManifestDataset(data_dir=data_dir, entries=splits["test"], transform=eval_transform)
+    train_ds = ManifestDataset(
+        data_dir=data_dir, entries=splits["train"], transform=train_transform, seed=seed
+    )
+    val_ds = ManifestDataset(
+        data_dir=data_dir, entries=splits["val"], transform=eval_transform, seed=seed
+    )
+    test_ds = ManifestDataset(
+        data_dir=data_dir, entries=splits["test"], transform=eval_transform, seed=seed
+    )
 
     batch_size = int(data_cfg.get("batch_size", 64))
     num_workers = int(data_cfg.get("num_workers", 2))

@@ -460,23 +460,37 @@ def test_roadsigns_audit_duplicates_conflicts_leakage_and_manifest(tmp_path: Pat
     assert manifest2 is not None
     assert manifest1["splits"] == manifest2["splits"]
 
-    # Manifest-backed DataLoader reload & deterministic batch reproduction
-    cfg = load_config(PROJECT_ROOT / "configs" / "roadsigns.yaml")
-    cfg["data"]["data_dir"] = str(dataset_root)
-    cfg["data"]["manifest_path"] = str(manifest_path)
-    cfg["data"]["num_classes"] = 3
-    cfg["data"]["image_size"] = 32
-    cfg["data"]["batch_size"] = 8
-    cfg["data"]["num_workers"] = 0
-    cfg["data"]["pin_memory"] = False
-    validate_config(cfg)
+    # Manifest-backed DataLoader reload & deterministic batch reproduction (num_workers=0 and >0)
+    for workers in (0, 2):
+        cfg = load_config(PROJECT_ROOT / "configs" / "roadsigns.yaml")
+        cfg["data"]["data_dir"] = str(dataset_root)
+        cfg["data"]["manifest_path"] = str(manifest_path)
+        cfg["data"]["num_classes"] = 3
+        cfg["data"]["image_size"] = 32
+        cfg["data"]["batch_size"] = 8
+        cfg["data"]["num_workers"] = workers
+        cfg["data"]["pin_memory"] = False
+        validate_config(cfg)
 
-    b1 = create_dataloaders(cfg)
-    b2 = create_dataloaders(cfg)
-    assert b1.split_sizes == manifest1["split_sizes"]
-    assert b1.class_to_idx == manifest1["class_to_idx"]
-    assert b1.class_counts == manifest1["class_counts"]
-    imgs1, lbls1 = next(iter(b1.train_loader))
-    imgs2, lbls2 = next(iter(b2.train_loader))
-    assert torch.equal(lbls1, lbls2)
-    assert torch.allclose(imgs1, imgs2)
+        b1 = create_dataloaders(cfg)
+        b2 = create_dataloaders(cfg)
+        assert b1.split_sizes == manifest1["split_sizes"]
+        assert b1.class_to_idx == manifest1["class_to_idx"]
+        assert b1.class_counts == manifest1["class_counts"]
+
+        imgs1_e1, lbls1_e1 = next(iter(b1.train_loader))
+        imgs2_e1, lbls2_e1 = next(iter(b2.train_loader))
+        assert torch.equal(lbls1_e1, lbls2_e1)
+        assert torch.allclose(imgs1_e1, imgs2_e1)
+
+        # Repeated epochs must advance augmentations while staying reproducible across loaders
+        imgs1_e2, lbls1_e2 = next(iter(b1.train_loader))
+        imgs2_e2, lbls2_e2 = next(iter(b2.train_loader))
+        assert torch.equal(lbls1_e2, lbls2_e2)
+        assert torch.allclose(imgs1_e2, imgs2_e2)
+        assert not torch.allclose(imgs1_e1, imgs1_e2)
+
+        val_imgs1, val_lbls1 = next(iter(b1.val_loader))
+        val_imgs2, val_lbls2 = next(iter(b2.val_loader))
+        assert torch.equal(val_lbls1, val_lbls2)
+        assert torch.allclose(val_imgs1, val_imgs2)
