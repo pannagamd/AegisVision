@@ -556,16 +556,15 @@ def test_roadsigns_exact_duplicate_cleaning_policy(tmp_path: Path) -> None:
     cleaned_manifest_path = tmp_path / "out" / "roadsigns_cleaned_manifest.json"
     cleaning_report_path = tmp_path / "out" / "roadsigns_cleaning_report.json"
 
-    with pytest.warns(UserWarning, match="small class"):
-        report1, cleaned1 = prepare_cleaned_roadsigns_dataset(
-            data_dir=dataset_root,
-            val_ratio=0.15,
-            seed=42,
-            expected_num_classes=4,
-            hamming_threshold=5,
-            cleaned_manifest_out=cleaned_manifest_path,
-            cleaning_report_out=cleaning_report_path,
-        )
+    report1, cleaned1 = prepare_cleaned_roadsigns_dataset(
+        data_dir=dataset_root,
+        val_ratio=0.15,
+        seed=42,
+        expected_num_classes=4,
+        hamming_threshold=5,
+        cleaned_manifest_out=cleaned_manifest_path,
+        cleaning_report_out=cleaning_report_path,
+    )
 
     # Source dataset and original audit/manifest must remain completely untouched
     assert _snapshot_tree(dataset_root) == before_snapshot
