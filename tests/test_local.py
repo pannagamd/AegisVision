@@ -49,9 +49,14 @@ CONFIG_FILES = [
 ]
 
 
-def _create_synthetic_image_folder(root: Path, num_classes: int = 3, per_class: int = 20) -> Path:
+def _create_synthetic_image_folder(
+    root: Path,
+    num_classes: int = 3,
+    per_class: int = 20,
+    seed: int = 42,
+) -> Path:
     """Create a tiny class-per-folder RGB PNG dataset for testing."""
-    rng = np.random.default_rng(42)
+    rng = np.random.default_rng(seed)
     for c in range(num_classes):
         class_dir = root / f"class_{c}"
         class_dir.mkdir(parents=True, exist_ok=True)
@@ -386,8 +391,8 @@ def _snapshot_tree(root: Path) -> dict[str, str]:
 
 def test_roadsigns_audit_duplicates_conflicts_leakage_and_manifest(tmp_path: Path) -> None:
     dataset_root = tmp_path / "Dataset"
-    _create_synthetic_image_folder(dataset_root / "train", num_classes=3, per_class=10)
-    _create_synthetic_image_folder(dataset_root / "test", num_classes=3, per_class=4)
+    _create_synthetic_image_folder(dataset_root / "train", num_classes=3, per_class=10, seed=42)
+    _create_synthetic_image_folder(dataset_root / "test", num_classes=3, per_class=4, seed=1042)
 
     # 1. Exact duplicate within train (same class)
     src_img = dataset_root / "train" / "class_0" / "img_000.png"
@@ -503,8 +508,8 @@ def test_roadsigns_audit_duplicates_conflicts_leakage_and_manifest(tmp_path: Pat
 
 def test_roadsigns_exact_duplicate_cleaning_policy(tmp_path: Path) -> None:
     dataset_root = tmp_path / "Dataset"
-    _create_synthetic_image_folder(dataset_root / "train", num_classes=4, per_class=8)
-    _create_synthetic_image_folder(dataset_root / "test", num_classes=4, per_class=3)
+    _create_synthetic_image_folder(dataset_root / "train", num_classes=4, per_class=8, seed=42)
+    _create_synthetic_image_folder(dataset_root / "test", num_classes=4, per_class=3, seed=1042)
 
     # Make class_3 in train contain ONLY a single image that also leaks into test -> becomes empty after cleaning
     c3_train = dataset_root / "train" / "class_3"
