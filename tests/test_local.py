@@ -25,7 +25,12 @@ from src.datasets.loaders import (
     create_dataloaders,
     stratified_train_val_test_split,
 )
-from src.datasets.prepare_roadsigns import compute_sha256, prepare_roadsigns_dataset
+from src.datasets.prepare_roadsigns import (
+    compute_sha256,
+    prepare_cleaned_roadsigns_dataset,
+    prepare_roadsigns_dataset,
+    validate_manifest_sha256_disjoint,
+)
 from src.evaluation.evaluate import (
     compute_classification_metrics,
     evaluate_model,
@@ -494,3 +499,127 @@ def test_roadsigns_audit_duplicates_conflicts_leakage_and_manifest(tmp_path: Pat
         val_imgs2, val_lbls2 = next(iter(b2.val_loader))
         assert torch.equal(val_lbls1, val_lbls2)
         assert torch.allclose(val_imgs1, val_imgs2)
+
+
+def test_roadsigns_exact_duplicate_cleaning_policy(tmp_path: Path) -> None:
+    dataset_root = tmp_path / "Dataset"
+    _create_synthetic_image_folder(dataset_root / "train", num_classes=4, per_class=8)
+    _create_synthetic_image_folder(dataset_root / "test", num_classes=4, per_class=3)
+
+    # Make class_3 in train contain ONLY a single image that also leaks into test -> becomes empty after cleaning
+    c3_train = dataset_root / "train" / "class_3"
+    for p in sorted(c3_train.glob("*.png"))[1:]:
+        p.unlink()
+    c3_only = next(c3_train.glob("*.png"))
+    (dataset_root / "test" / "class_3" / "leak_c3.png").write_bytes(c3_only.read_bytes())
+
+    # Same-label exact duplicate in class_0 -> deterministic keep min rel_path (dup_a < dup_z)
+    c0_src = dataset_root / "train" / "class_0" / "img_000.png"
+    (dataset_root / "train" / "class_0" / "img_000_dup_z.png").write_bytes(c0_src.read_bytes())
+
+    # Conflicting-label exact duplicate across class_0 and class_1 -> both quarantined
+    conflict_arr = np.full((32, 32, 3), 77, dtype=np.uint8)
+    conflict_img = Image.fromarray(conflict_arr, mode="RGB")
+    conflict_img.save(dataset_root / "train" / "class_0" / "conflict_x.png")
+    conflict_img.save(dataset_root / "train" / "class_1" / "conflict_y.png")
+
+    # Near-duplicate between train class_1 and test class_2 -> must NOT be excluded
+    near_arr = np.full((32, 32, 3), 140, dtype=np.uint8)
+    near_arr[:, 16:] = 220
+    Image.fromarray(near_arr, mode="RGB").save(dataset_root / "train" / "class_1" / "near_keep.png")
+    near_test = near_arr.copy()
+    near_test[0, 0, 0] = 141
+    Image.fromarray(near_test, mode="RGB").save(dataset_root / "test" / "class_2" / "near_test.png")
+
+    before_snapshot = _snapshot_tree(dataset_root)
+
+    # First generate original uncleaned manifest & audit
+    orig_manifest_path = tmp_path / "out" / "roadsigns_manifest.json"
+    orig_audit_path = tmp_path / "out" / "roadsigns_dataset_audit.json"
+    prepare_roadsigns_dataset(
+        data_dir=dataset_root,
+        val_ratio=0.15,
+        seed=42,
+        expected_num_classes=4,
+        hamming_threshold=5,
+        manifest_out=orig_manifest_path,
+        audit_out=orig_audit_path,
+    )
+    orig_manifest_bytes = orig_manifest_path.read_bytes()
+    orig_audit_bytes = orig_audit_path.read_bytes()
+
+    cleaned_manifest_path = tmp_path / "out" / "roadsigns_cleaned_manifest.json"
+    cleaning_report_path = tmp_path / "out" / "roadsigns_cleaning_report.json"
+
+    with pytest.warns(UserWarning, match="small class"):
+        report1, cleaned1 = prepare_cleaned_roadsigns_dataset(
+            data_dir=dataset_root,
+            val_ratio=0.15,
+            seed=42,
+            expected_num_classes=4,
+            hamming_threshold=5,
+            cleaned_manifest_out=cleaned_manifest_path,
+            cleaning_report_out=cleaning_report_path,
+        )
+
+    # Source dataset and original audit/manifest must remain completely untouched
+    assert _snapshot_tree(dataset_root) == before_snapshot
+    assert orig_manifest_path.read_bytes() == orig_manifest_bytes
+    assert orig_audit_path.read_bytes() == orig_audit_bytes
+    assert cleaned_manifest_path.is_file() and cleaning_report_path.is_file()
+
+    # Check exclusion reasons
+    reasons = report1["excluded_counts_by_reason"]
+    assert reasons["exact_test_leakage"] == 1
+    assert reasons["exact_conflicting_labels"] == 2
+    assert reasons["exact_same_label_duplicate"] == 1
+    assert report1["total_excluded"] == 4
+
+    # Official test set preserved intact (4*3 + leak_c3 + near_test = 14)
+    assert cleaned1["split_sizes"]["test"] == 14
+    # Near-duplicate in train must still be present
+    all_cleaned_train_paths = {
+        e["rel_path"] for e in cleaned1["splits"]["train"] + cleaned1["splits"]["val"]
+    }
+    assert "train/class_1/near_keep.png" in all_cleaned_train_paths
+    assert "train/class_0/img_000.png" in all_cleaned_train_paths
+    assert "train/class_0/img_000_dup_z.png" not in all_cleaned_train_paths
+    assert "train/class_0/conflict_x.png" not in all_cleaned_train_paths
+    assert "train/class_1/conflict_y.png" not in all_cleaned_train_paths
+
+    # Class mapping preserved and empty class reported explicitly
+    assert cleaned1["num_classes"] == 4
+    assert cleaned1["class_to_idx"] == {"class_0": 0, "class_1": 1, "class_2": 2, "class_3": 3}
+    assert report1["empty_train_classes"] == ["class_3"]
+
+    # Zero exact SHA-256 overlap across all three splits
+    assert validate_manifest_sha256_disjoint(cleaned1) == {
+        "train_val": 0,
+        "train_test": 0,
+        "val_test": 0,
+    }
+
+    # Deterministic reproduction
+    report2, cleaned2 = prepare_cleaned_roadsigns_dataset(
+        data_dir=dataset_root,
+        val_ratio=0.15,
+        seed=42,
+        expected_num_classes=4,
+        hamming_threshold=5,
+        cleaned_manifest_out=None,
+        cleaning_report_out=None,
+    )
+    assert cleaned1["splits"] == cleaned2["splits"]
+    assert report1["excluded_records"] == report2["excluded_records"]
+
+    # Reload via DataLoader
+    cfg = load_config(PROJECT_ROOT / "configs" / "roadsigns.yaml")
+    cfg["data"]["data_dir"] = str(dataset_root)
+    cfg["data"]["manifest_path"] = str(cleaned_manifest_path)
+    cfg["data"]["num_classes"] = 4
+    cfg["data"]["image_size"] = 32
+    cfg["data"]["batch_size"] = 8
+    cfg["data"]["num_workers"] = 0
+    cfg["data"]["pin_memory"] = False
+    bundle = create_dataloaders(cfg)
+    assert bundle.split_sizes == cleaned1["split_sizes"]
