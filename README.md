@@ -1,103 +1,104 @@
 # AegisVision
 
-Adversarial robustness research benchmark evaluating ResNet-18 models across Road Signs, PneumoniaMNIST, and PathMNIST datasets under Fast Gradient Sign Method (FGSM) attacks.
+Adversarial robustness research benchmark evaluating CNNs (ResNet-18, MobileNetV3-Small, ResNet-50) across Indian Road Signs, MedMNIST (PneumoniaMNIST, BloodMNIST, OrganAMNIST, PathMNIST), and ImageNet-1K.
 
 ## Project Structure
 
 ```text
 AegisVision/
-├── configs/
-│   ├── roadsigns.yaml          # Class-per-folder Road Signs config (70:15:15 split)
-│   ├── pneumoniamnist.yaml     # Binary PneumoniaMNIST config
-│   └── pathmnist.yaml          # 9-class PathMNIST config
+├── configs/                    # YAML configs (roadsigns, medmnist, mobilenetv3, imagenet)
 ├── data/
 │   ├── raw/                    # Raw datasets (excluded from git)
-│   └── processed/              # Processed artifacts (excluded from git)
-├── models/
-│   └── checkpoints/            # Saved best/last .pth checkpoints
+│   └── processed/              # Cleaned split manifests (roadsigns_cleaned_manifest.json)
+├── models/checkpoints/         # Saved _best.pth / _last.pth checkpoints (excluded from git)
+├── notebooks/                  # Kaggle recovery, verification, and baseline notebooks
 ├── results/
-│   ├── metrics/                # Training logs & evaluation/FGSM JSON metrics
-│   ├── plots/                  # Accuracy vs. epsilon PNG plots
-│   └── confusion_matrices/     # Confusion matrix PNG heatmaps
+│   ├── clean_baselines.csv     # Verified clean-baseline summary table (tracked)
+│   ├── clean_baselines.md      # Readable clean-baseline report (tracked)
+│   ├── metrics/                # Per-run configs, logs, and JSON metrics (excluded from git)
+│   ├── plots/                  # Curves & plots (excluded from git)
+│   └── confusion_matrices/     # Confusion matrix PNGs (excluded from git)
+├── scripts/
+│   ├── setup_kaggle_connection.py  # Store Kaggle Jupyter URL in OS keyring
+│   └── run_kaggle_notebook.py      # Execute notebooks remotely on Kaggle GPU
 ├── src/
-│   ├── __init__.py
-│   ├── utils.py                # Config loading, validation, seeding, JSON helpers
-│   ├── models/
-│   │   ├── __init__.py
-│   │   └── resnet.py           # ResNet-18 with built-in ImageNet normalization
-│   ├── datasets/
-│   │   ├── __init__.py
-│   │   └── loaders.py          # ImageFolder (70:15:15 stratified) & MedMNIST loaders
-│   ├── training/
-│   │   ├── __init__.py
-│   │   └── train.py            # Config-driven training loop (Adam, CosineLR, AMP)
-│   ├── evaluation/
-│   │   ├── __init__.py
-│   │   └── evaluate.py         # Accuracy, CM, AUC, sensitivity, specificity
-│   └── attacks/
-│       ├── __init__.py
-│       └── fgsm.py             # FGSM attack & accuracy-vs-epsilon evaluation
-├── tests/
-│   └── test_local.py           # Lightweight CPU verification tests (synthetic data)
-├── requirements.txt
-└── README.md
+│   ├── utils.py                # Config loading, validation, seeding, JSON/YAML helpers
+│   ├── models/                 # Normalize, NormalizedModel, AegisResNet18, build_model factory
+│   ├── datasets/               # Loaders, ManifestDataset, prepare_roadsigns.py
+│   ├── training/train.py       # Training loop (class weights, early stopping, AMP, resume)
+│   ├── evaluation/             # evaluate.py (metrics + CM) & imagenet_eval.py
+│   └── attacks/fgsm.py         # FGSM evaluation in [0, 1] pixel space
+└── tests/test_local.py         # Offline CPU verification suite
 ```
 
-## Architecture Highlights
+## Architecture & Reproducibility Highlights
 
-- **Built-in ImageNet Normalization (`AegisResNet18`)**: Pixel normalization `(x - mean) / std` is registered as buffers inside the model's `forward()` pass. Datasets emit `[0, 1]` tensors, enabling FGSM perturbations to operate cleanly in bounded `[0, 1]` pixel space.
-- **Reproducible Splits**: Class-per-folder datasets (Road Signs) use deterministic stratified `70:15:15` train/validation/test splits via `sklearn.model_selection.train_test_split`, with separate train augmentation and clean eval transforms.
-- **Automated Experiment Outputs**: Training saves `_best.pth` and `_last.pth` checkpoints plus `_train_log.json`; evaluation saves `_metrics.json` and confusion matrix `.png`; FGSM saves `_fgsm_metrics.json` and accuracy-vs-epsilon `.png`.
+- **In-Model ImageNet Normalization (`Normalize` / `AegisResNet18`)**: Datasets emit `[0, 1]` RGB tensors without `transforms.Normalize`. ImageNet normalization `(x - mean) / std` runs once inside the model's `forward()`.
+- **Deterministic Road Signs Cleaning (`prepare_roadsigns.py`)**: Preserves the official `test/` split (`1,288` images) and generates `data/processed/roadsigns_cleaned_manifest.json` (`2,534` train / `451` val / `1,288` test across `85` classes) with zero exact SHA-256 cross-split overlap.
+- **Resume & Tracking**: Training saves `_best.pth`, `_last.pth`, resolved `_config.yaml`, and `_train_log.json` after every epoch, supporting `--resume <last.pth>`.
 
-## Local Setup (CPU Verification Only)
+## Quick Start
 
-1. Create and activate a virtual environment (recommended):
-   ```bash
-   python -m venv .venv
-   # Windows PowerShell:
-   .venv\Scripts\Activate.ps1
-   # Linux/macOS:
-   source .venv/bin/activate
-   ```
-2. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-3. Run lightweight local verification tests (no dataset downloads, no pretrained weight downloads, no full training):
-   ```bash
-   python -m pytest -v tests/test_local.py
-   ```
+### 1. Local Environment & Offline Tests
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python3 -m pytest -v tests/test_local.py
+```
 
-## Kaggle Execution Instructions (GPU Training & Evaluation)
+### 2. Kaggle Remote Notebook Execution
+Configure the Kaggle Jupyter Server URL once (stored in OS keyring, never in repo files):
+```bash
+python3 scripts/setup_kaggle_connection.py
+python3 scripts/run_kaggle_notebook.py notebooks/kaggle_baselines.ipynb
+```
 
-1. **Clone the repository and checkout `pannaga` in a Kaggle Notebook (with GPU T4/P100 enabled):**
-   ```bash
-   !git clone -b pannaga <YOUR_REPO_URL> AegisVision
-   %cd AegisVision
-   !pip install -q medmnist PyYAML
-   ```
-2. **Train models:**
-   - **Road Signs** (point `--data-dir` to your mounted Kaggle Road Signs class-per-folder directory):
-     ```bash
-     !python -m src.training.train --config configs/roadsigns.yaml --data-dir /kaggle/input/<roadsigns-dataset-folder>
-     ```
-   - **PneumoniaMNIST** (automatically downloads via `medmnist` into `data/raw/medmnist`):
-     ```bash
-     !python -m src.training.train --config configs/pneumoniamnist.yaml
-     ```
-   - **PathMNIST**:
-     ```bash
-     !python -m src.training.train --config configs/pathmnist.yaml
-     ```
-3. **Evaluate clean test performance (metrics JSON + confusion matrix PNG):**
-   ```bash
-   !python -m src.evaluation.evaluate --config configs/roadsigns.yaml --checkpoint models/checkpoints/roadsigns_resnet18_best.pth --data-dir /kaggle/input/<roadsigns-dataset-folder>
-   !python -m src.evaluation.evaluate --config configs/pneumoniamnist.yaml --checkpoint models/checkpoints/pneumoniamnist_resnet18_best.pth
-   !python -m src.evaluation.evaluate --config configs/pathmnist.yaml --checkpoint models/checkpoints/pathmnist_resnet18_best.pth
-   ```
-4. **Run FGSM adversarial robustness evaluation (FGSM JSON + accuracy-vs-epsilon PNG):**
-   ```bash
-   !python -m src.attacks.fgsm --config configs/roadsigns.yaml --checkpoint models/checkpoints/roadsigns_resnet18_best.pth --data-dir /kaggle/input/<roadsigns-dataset-folder>
-   !python -m src.attacks.fgsm --config configs/pneumoniamnist.yaml --checkpoint models/checkpoints/pneumoniamnist_resnet18_best.pth
-   !python -m src.attacks.fgsm --config configs/pathmnist.yaml --checkpoint models/checkpoints/pathmnist_resnet18_best.pth
-   ```
+### 3. Road Signs Dataset Audit & Cleaned Manifest
+```bash
+python -m src.datasets.prepare_roadsigns \
+  --config configs/roadsigns.yaml \
+  --data-dir data/raw/roadsigns/Dataset
+python -m src.datasets.prepare_roadsigns \
+  --clean --config configs/roadsigns.yaml \
+  --data-dir data/raw/roadsigns/Dataset
+```
+
+### 4. Training, Resume, and Evaluation
+```bash
+# Train a clean baseline (examples)
+python -m src.training.train --config configs/pneumoniamnist_resnet18_v2.yaml
+python -m src.training.train --config configs/bloodmnist_resnet18_v1.yaml
+python -m src.training.train --config configs/organamnist_resnet18_v1.yaml
+python -m src.training.train --config configs/roadsigns_mobilenetv3_cleaned_v1.yaml
+
+# Resume an interrupted run
+python -m src.training.train --config configs/bloodmnist_resnet18_v1.yaml --resume models/checkpoints/bloodmnist_resnet18_v1_last.pth
+
+# Evaluate a checkpoint on the test split
+python -m src.evaluation.evaluate \
+  --config configs/roadsigns_resnet18_cleaned_v1.yaml \
+  --checkpoint models/checkpoints/roadsigns_resnet18_cleaned_v1_best.pth \
+  --split test
+
+# Evaluate pretrained ResNet-50 on ImageNet-1K 1,000-image validation subset
+python -m src.evaluation.imagenet_eval \
+  --config configs/imagenet_resnet50_val1k.yaml \
+  --data-dir /kaggle/input/<imagenet-val-dir>
+```
+
+### 5. Reloading a Baseline Checkpoint (Teammate Handoff)
+```python
+import torch
+from src.models import build_model
+from src.utils import load_config
+
+cfg = load_config("configs/roadsigns_resnet18_cleaned_v1.yaml")
+cfg["model"]["pretrained"] = False  # Checkpoint supplies weights; no download needed
+ckpt = torch.load("models/checkpoints/roadsigns_resnet18_cleaned_v1_best.pth", map_location="cuda", weights_only=False)
+model = build_model(cfg, num_classes=int(ckpt["num_classes"])).cuda()
+model.load_state_dict(ckpt["model_state_dict"], strict=True)
+model.eval()
+```
+
+See [results/clean_baselines.md](results/clean_baselines.md) and [results/clean_baselines.csv](results/clean_baselines.csv) for verified clean-baseline metrics.

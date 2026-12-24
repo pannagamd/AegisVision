@@ -35,6 +35,7 @@ htmlcov/
 
 # Jupyter
 .ipynb_checkpoints/
+*.executed.ipynb
 
 # Environment variables and secrets
 .env

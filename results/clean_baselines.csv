@@ -1,0 +1,9 @@
+dataset,architecture,run_id,train_count,val_count,test_count,best_epoch,clean_accuracy,clean_accuracy_pct,balanced_accuracy,balanced_accuracy_pct,sensitivity,specificity,auc,checkpoint_location,verification_status
+Indian Road Signs (85),resnet18,roadsigns_resnet18_cleaned_v1,2534,451,1288,8,0.929348,92.93%,,,0.880592,0.999152,0.998187,models/checkpoints/roadsigns_resnet18_cleaned_v1_best.pth,Reproduced & Verified (primary)
+Indian Road Signs (85),mobilenet_v3_small,roadsigns_mobilenetv3_cleaned_v1,2534,451,1288,15,0.870342,87.03%,0.770144,77.01%,0.770144,0.998444,0.992447,models/checkpoints/roadsigns_mobilenetv3_cleaned_v1_best.pth,Newly Trained & Verified (transfer target)
+PneumoniaMNIST (2),resnet18,pneumoniamnist_resnet18_baseline_v1,4708,524,624,10,0.886218,88.62%,0.848291,84.83%,1.000000,0.696581,0.981076,models/checkpoints/pneumoniamnist_resnet18_baseline_v1_best.pth,Reproduced & Verified (primary)
+PneumoniaMNIST (2),resnet18,pneumoniamnist_resnet18_v2,4708,524,624,13,0.879808,87.98%,0.840598,84.06%,0.997436,0.683761,0.972189,models/checkpoints/pneumoniamnist_resnet18_v2_best.pth,Newly Trained & Verified (comparison)
+BloodMNIST (8),resnet18,bloodmnist_resnet18_v1,11959,1712,3421,15,0.976615,97.66%,0.977278,97.73%,0.977278,0.996615,0.998581,models/checkpoints/bloodmnist_resnet18_v1_best.pth,Newly Trained & Verified (primary)
+OrganAMNIST (11),resnet18,organamnist_resnet18_v1,34561,6491,17778,2,0.948419,94.84%,0.947788,94.78%,0.947788,0.994803,0.997720,models/checkpoints/organamnist_resnet18_v1_best.pth,Newly Trained & Verified (primary)
+PathMNIST (9),resnet18,pathmnist_resnet18_baseline_v1,89996,10004,7180,9,0.902507,90.25%,,,0.882257,0.987863,0.989210,models/checkpoints/pathmnist_resnet18_baseline_v1_best.pth,Reproduced & Verified (supplementary)
+ImageNet-1K val (1k subset),resnet50,imagenet_resnet50_val1k,0,0,1000,pretrained,,Pending,,Pending,,,,ResNet50_Weights.DEFAULT,Pending (ImageNet-1K val not attached)
