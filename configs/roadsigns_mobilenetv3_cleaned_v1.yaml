@@ -1,0 +1,50 @@
+# Road Signs MobileNetV3-Small baseline v1 (second architecture on cleaned manifest)
+experiment_name: roadsigns_mobilenetv3_cleaned_v1
+seed: 42
+
+data:
+  dataset_type: train_test_image_folder
+  dataset_name: roadsigns
+  data_dir: data/raw/roadsigns/Dataset
+  manifest_path: data/processed/roadsigns_cleaned_manifest.json
+  require_manifest: true
+  image_size: 224
+  num_classes: 85
+  val_ratio: 0.15
+  batch_size: 64
+  num_workers: 2
+  pin_memory: true
+  augmentation:
+    random_horizontal_flip: false # Preserve directional traffic signs
+    random_rotation_degrees: 10
+
+model:
+  architecture: mobilenet_v3_small
+  pretrained: true
+  dropout: 0.2
+  freeze_backbone: false
+
+training:
+  epochs: 15
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  optimizer: adam
+  scheduler: cosine
+  eta_min: 0.000001
+  mixed_precision: true
+  class_weighting: none
+  selection_metric: val_acc
+  early_stopping_patience: 5
+  checkpoint_dir: models/checkpoints
+  log_dir: results/metrics
+
+evaluation:
+  metrics_dir: results/metrics
+  plots_dir: results/plots
+  confusion_matrix_dir: results/confusion_matrices
+
+attack:
+  method: fgsm
+  epsilons: [0.0, 0.00392157, 0.00784314, 0.01568627, 0.03137255]
+  clip_min: 0.0
+  clip_max: 1.0

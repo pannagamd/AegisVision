@@ -1,5 +1,6 @@
 """Model architectures and input normalization wrappers for AegisVision."""
 
+from src.models.factory import build_model
 from src.models.normalize import (
     IMAGENET_MEAN,
     IMAGENET_STD,
@@ -15,6 +16,7 @@ __all__ = [
     "IMAGENET_STD",
     "Normalize",
     "NormalizedModel",
+    "build_model",
     "build_resnet18",
     "wrap_with_normalize",
 ]

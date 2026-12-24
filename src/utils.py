@@ -33,9 +33,11 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
     return config
 
 
-def validate_config(config: dict[str, Any]) -> None:
+def validate_config(
+    config: dict[str, Any],
+    required_sections: tuple[str, ...] = ("data", "model", "training", "evaluation", "attack"),
+) -> None:
     """Validate required sections and values in an experiment config."""
-    required_sections = ("data", "model", "training", "evaluation", "attack")
     for section in required_sections:
         if section not in config or not isinstance(config[section], dict):
             raise ValueError(f"Config missing required section: '{section}'")
@@ -68,12 +70,16 @@ def validate_config(config: dict[str, Any]) -> None:
         if not str(data_cfg["manifest_path"]).strip():
             raise ValueError("data.manifest_path must be a non-empty path when provided")
 
-    attack_cfg = config["attack"]
-    epsilons = attack_cfg.get("epsilons", [])
-    if not isinstance(epsilons, list) or len(epsilons) == 0:
-        raise ValueError("attack.epsilons must be a non-empty list of numbers")
-    if any(float(eps) < 0 for eps in epsilons):
-        raise ValueError("attack.epsilons values must be non-negative")
+    if bool(data_cfg.get("require_manifest", False)) and not data_cfg.get("manifest_path"):
+        raise ValueError("data.require_manifest is true, so data.manifest_path must be provided")
+
+    if "attack" in config and isinstance(config["attack"], dict):
+        attack_cfg = config["attack"]
+        epsilons = attack_cfg.get("epsilons", [])
+        if not isinstance(epsilons, list) or len(epsilons) == 0:
+            raise ValueError("attack.epsilons must be a non-empty list of numbers")
+        if any(float(eps) < 0 for eps in epsilons):
+            raise ValueError("attack.epsilons values must be non-negative")
 
 
 def set_seed(seed: int) -> None:
@@ -98,4 +104,13 @@ def save_json(payload: dict[str, Any], path: str | Path) -> Path:
     ensure_dir(out_path.parent)
     with out_path.open("w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
+    return out_path
+
+
+def save_yaml(payload: dict[str, Any], path: str | Path) -> Path:
+    """Write a dictionary to a YAML file, creating parent directories."""
+    out_path = Path(path)
+    ensure_dir(out_path.parent)
+    with out_path.open("w", encoding="utf-8") as f:
+        yaml.safe_dump(payload, f, sort_keys=False)
     return out_path

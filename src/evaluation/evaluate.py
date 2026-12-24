@@ -16,7 +16,7 @@ from sklearn.metrics import accuracy_score, confusion_matrix, roc_auc_score
 from torch.utils.data import DataLoader
 
 from src.datasets.loaders import create_dataloaders
-from src.models.resnet import build_resnet18
+from src.models.factory import build_model
 from src.utils import ensure_dir, get_device, load_config, save_json, set_seed, validate_config
 
 
@@ -93,6 +93,7 @@ def compute_classification_metrics(
     else:
         sensitivity = float(np.mean(sens_list)) if sens_list else None
         specificity = float(np.mean(spec_list)) if spec_list else None
+    balanced_accuracy = float(np.mean(sens_list)) if sens_list else None
 
     auc: float | None = None
     auc_note: str | None = None
@@ -121,6 +122,7 @@ def compute_classification_metrics(
         "num_samples": int(y_true_arr.size),
         "num_classes": int(num_classes),
         "accuracy": acc,
+        "balanced_accuracy": balanced_accuracy,
         "sensitivity": sensitivity,
         "specificity": specificity,
         "auc": auc,
@@ -240,7 +242,7 @@ def evaluate_checkpoint(
     model_cfg = dict(config)
     model_cfg["model"] = dict(config.get("model", {}))
     model_cfg["model"]["pretrained"] = False  # Checkpoint supplies weights
-    model = build_resnet18(model_cfg, num_classes=num_classes)
+    model = build_model(model_cfg, num_classes=num_classes)
     model.load_state_dict(ckpt["model_state_dict"])
 
     metrics = evaluate_model(
@@ -289,6 +291,7 @@ def main() -> None:
     metrics = evaluate_checkpoint(config=config, checkpoint_path=args.checkpoint, split=args.split)
     print(
         f"Evaluation complete | split={args.split} | accuracy={metrics['accuracy']:.4f} "
+        f"| balanced_acc={metrics['balanced_accuracy']} "
         f"| auc={metrics['auc']} | sensitivity={metrics['sensitivity']} | specificity={metrics['specificity']}"
     )
 

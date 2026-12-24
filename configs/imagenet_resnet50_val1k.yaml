@@ -1,0 +1,27 @@
+# ImageNet-1K pretrained ResNet-50 validation subset evaluation (no training)
+experiment_name: imagenet_resnet50_val1k
+seed: 42
+
+data:
+  dataset_type: image_folder
+  dataset_name: imagenet1k_val
+  data_dir: data/raw/imagenet/val # Override on Kaggle via --data-dir (e.g. /kaggle/input/...)
+  subset_size: 1000
+  image_size: 224
+  resize_size: 256
+  num_classes: 1000
+  batch_size: 64
+  num_workers: 2
+  pin_memory: true
+
+model:
+  architecture: resnet50
+  pretrained: true
+  dropout: 0.0
+  freeze_backbone: false
+
+evaluation:
+  metrics_dir: results/metrics
+  plots_dir: results/plots
+  confusion_matrix_dir: results/confusion_matrices
+  subset_manifest_out: data/processed/imagenet_val1k_manifest.json

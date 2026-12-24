@@ -33,12 +33,15 @@ from src.datasets.prepare_roadsigns import (
 )
 from src.evaluation.evaluate import (
     compute_classification_metrics,
+    evaluate_checkpoint,
     evaluate_model,
     save_confusion_matrix_plot,
 )
+from src.evaluation.imagenet_eval import evaluate_imagenet_subset
+from src.models.factory import build_model
 from src.models.normalize import IMAGENET_MEAN, IMAGENET_STD, Normalize, wrap_with_normalize
 from src.models.resnet import AegisResNet18, build_resnet18
-from src.training.train import train_model
+from src.training.train import compute_training_class_weights, train_model
 from src.utils import load_config, validate_config
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +49,13 @@ CONFIG_FILES = [
     PROJECT_ROOT / "configs" / "roadsigns.yaml",
     PROJECT_ROOT / "configs" / "pneumoniamnist.yaml",
     PROJECT_ROOT / "configs" / "pathmnist.yaml",
+    PROJECT_ROOT / "configs" / "roadsigns_resnet18_cleaned_v1.yaml",
+    PROJECT_ROOT / "configs" / "pneumoniamnist_resnet18_baseline_v1.yaml",
+    PROJECT_ROOT / "configs" / "pathmnist_resnet18_baseline_v1.yaml",
+    PROJECT_ROOT / "configs" / "pneumoniamnist_resnet18_v2.yaml",
+    PROJECT_ROOT / "configs" / "bloodmnist_resnet18_v1.yaml",
+    PROJECT_ROOT / "configs" / "organamnist_resnet18_v1.yaml",
+    PROJECT_ROOT / "configs" / "roadsigns_mobilenetv3_cleaned_v1.yaml",
 ]
 
 
@@ -627,3 +637,122 @@ def test_roadsigns_exact_duplicate_cleaning_policy(tmp_path: Path) -> None:
     cfg["data"]["pin_memory"] = False
     bundle = create_dataloaders(cfg)
     assert bundle.split_sizes == cleaned1["split_sizes"]
+
+
+def test_require_manifest_blocks_fallback(tmp_path: Path) -> None:
+    cfg = load_config(PROJECT_ROOT / "configs" / "roadsigns_resnet18_cleaned_v1.yaml")
+    cfg["data"]["manifest_path"] = None
+    with pytest.raises(ValueError, match="require_manifest"):
+        validate_config(cfg)
+    with pytest.raises(ValueError, match="require_manifest"):
+        create_dataloaders(cfg)
+
+
+def test_model_factory_and_mobilenet_eval_reload(tmp_path: Path) -> None:
+    for arch in ("resnet18", "mobilenet_v3_small", "resnet50"):
+        cfg = {
+            "data": {"num_classes": 5},
+            "model": {"architecture": arch, "pretrained": False, "dropout": 0.1, "freeze_backbone": False},
+        }
+        model = build_model(cfg)
+        model.eval()
+        out = model(torch.rand(2, 3, 64, 64))
+        assert out.shape == (2, 5)
+
+    # Train 1 epoch of mobilenet_v3_small and verify evaluate_checkpoint reloads it
+    data_dir = _create_synthetic_image_folder(tmp_path / "mn_data", num_classes=3, per_class=8)
+    cfg = load_config(PROJECT_ROOT / "configs" / "roadsigns.yaml")
+    cfg["experiment_name"] = "mn_smoke"
+    cfg["data"]["dataset_type"] = "image_folder"
+    cfg["data"]["data_dir"] = str(data_dir)
+    cfg["data"]["num_classes"] = 3
+    cfg["data"]["image_size"] = 64
+    cfg["data"]["batch_size"] = 4
+    cfg["data"]["num_workers"] = 0
+    cfg["data"]["pin_memory"] = False
+    cfg["model"]["architecture"] = "mobilenet_v3_small"
+    cfg["model"]["pretrained"] = False
+    cfg["training"]["epochs"] = 1
+    cfg["training"]["mixed_precision"] = False
+    cfg["training"]["checkpoint_dir"] = str(tmp_path / "ckpt")
+    cfg["training"]["log_dir"] = str(tmp_path / "logs")
+    cfg["evaluation"]["metrics_dir"] = str(tmp_path / "logs")
+    cfg["evaluation"]["confusion_matrix_dir"] = str(tmp_path / "cm")
+
+    summary = train_model(cfg, device=torch.device("cpu"))
+    metrics = evaluate_checkpoint(cfg, summary["best_checkpoint"], split="test", device=torch.device("cpu"))
+    assert "balanced_accuracy" in metrics and metrics["num_classes"] == 3
+
+
+def test_class_weights_and_resume_training(tmp_path: Path) -> None:
+    data_dir = _create_synthetic_image_folder(tmp_path / "imb_data", num_classes=2, per_class=10)
+    # Remove 5 images from class_0 so class_0=5, class_1=10
+    for p in sorted((data_dir / "class_0").glob("*.png"))[5:]:
+        p.unlink()
+
+    cfg = load_config(PROJECT_ROOT / "configs" / "pneumoniamnist_resnet18_v2.yaml")
+    cfg["experiment_name"] = "resume_test"
+    cfg["data"]["dataset_type"] = "image_folder"
+    cfg["data"]["data_dir"] = str(data_dir)
+    cfg["data"]["image_size"] = 32
+    cfg["data"]["batch_size"] = 4
+    cfg["data"]["num_workers"] = 0
+    cfg["data"]["pin_memory"] = False
+    cfg["model"]["pretrained"] = False
+    cfg["training"]["epochs"] = 1
+    cfg["training"]["mixed_precision"] = False
+    cfg["training"]["checkpoint_dir"] = str(tmp_path / "ckpt")
+    cfg["training"]["log_dir"] = str(tmp_path / "logs")
+
+    bundle = create_dataloaders(cfg)
+    weights, counts = compute_training_class_weights(bundle, mode="balanced")
+    assert weights is not None and weights.shape == (2,)
+    assert counts["class_0"] < counts["class_1"]
+    assert float(weights[0]) > float(weights[1])
+
+    s1 = train_model(cfg, data_bundle=bundle, device=torch.device("cpu"))
+    assert len(s1["history"]) == 1
+
+    cfg["training"]["epochs"] = 2
+    s2 = train_model(
+        cfg,
+        data_bundle=bundle,
+        device=torch.device("cpu"),
+        resume_from=s1["last_checkpoint"],
+    )
+    assert len(s2["history"]) == 2
+    assert s2["history"][1]["epoch"] == 2
+
+    # Teammate disposable fine-tuning check (no pretrained download)
+    ckpt = torch.load(s2["best_checkpoint"], map_location="cpu", weights_only=False)
+    m_cfg = load_config(PROJECT_ROOT / "configs" / "pneumoniamnist_resnet18_v2.yaml")
+    m_cfg["model"]["pretrained"] = False
+    m = build_model(m_cfg, num_classes=int(ckpt["num_classes"]))
+    m.load_state_dict(ckpt["model_state_dict"], strict=True)
+    m.train()
+    opt = torch.optim.Adam(m.parameters(), lr=1e-4)
+    loss = torch.nn.CrossEntropyLoss()(m(torch.rand(2, 3, 32, 32)), torch.tensor([0, 1]))
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+
+
+def test_imagenet_subset_eval_synthetic(tmp_path: Path) -> None:
+    data_dir = _create_synthetic_image_folder(tmp_path / "inet_val", num_classes=5, per_class=3)
+    cfg = load_config(PROJECT_ROOT / "configs" / "imagenet_resnet50_val1k.yaml")
+    cfg["data"]["data_dir"] = str(data_dir)
+    cfg["data"]["subset_size"] = 6
+    cfg["data"]["num_classes"] = 5
+    cfg["data"]["resize_size"] = 40
+    cfg["data"]["image_size"] = 32
+    cfg["data"]["batch_size"] = 3
+    cfg["data"]["num_workers"] = 0
+    cfg["data"]["pin_memory"] = False
+    cfg["model"]["pretrained"] = False
+    cfg["evaluation"]["metrics_dir"] = str(tmp_path / "metrics")
+    cfg["evaluation"]["subset_manifest_out"] = str(tmp_path / "inet_manifest.json")
+
+    res = evaluate_imagenet_subset(cfg, device=torch.device("cpu"))
+    assert res["num_samples"] == 6
+    assert 0.0 <= res["top1_accuracy"] <= 1.0
+    assert Path(res["subset_manifest"]).is_file()

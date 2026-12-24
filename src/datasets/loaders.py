@@ -641,6 +641,13 @@ def _load_medmnist_bundle(
     num_workers = int(data_cfg.get("num_workers", 2))
     pin_memory = bool(data_cfg.get("pin_memory", True))
 
+    class_counts: dict[str, dict[str, int]] = {}
+    for split_name, ds in (("train", train_ds), ("val", val_ds), ("test", test_ds)):
+        raw_labels = getattr(ds, "labels", None)
+        if raw_labels is not None:
+            flat_labels = np.asarray(raw_labels).reshape(-1).astype(int).tolist()
+            class_counts[split_name] = _compute_class_counts(flat_labels, class_names)
+
     return DataBundle(
         train_loader=_make_dataloader(train_ds, batch_size, True, num_workers, pin_memory),
         val_loader=_make_dataloader(val_ds, batch_size, False, num_workers, pin_memory),
@@ -649,6 +656,7 @@ def _load_medmnist_bundle(
         class_names=class_names,
         split_sizes={"train": len(train_ds), "val": len(val_ds), "test": len(test_ds)},
         class_to_idx={name: idx for idx, name in enumerate(class_names)},
+        class_counts=class_counts,
     )
 
 
@@ -661,6 +669,9 @@ def create_dataloaders(config: dict[str, Any]) -> DataBundle:
         image_size=image_size,
         augmentation_cfg=data_cfg.get("augmentation"),
     )
+
+    if bool(data_cfg.get("require_manifest", False)) and not data_cfg.get("manifest_path"):
+        raise ValueError("data.require_manifest is true, so data.manifest_path must be set")
 
     if data_cfg.get("manifest_path"):
         return _load_manifest_bundle(

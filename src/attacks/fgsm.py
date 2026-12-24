@@ -14,7 +14,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from src.datasets.loaders import create_dataloaders
-from src.models.resnet import build_resnet18
+from src.models.factory import build_model
 from src.utils import ensure_dir, get_device, load_config, save_json, set_seed, validate_config
 
 
@@ -177,7 +177,7 @@ def run_fgsm_evaluation(
     model_cfg = dict(config)
     model_cfg["model"] = dict(config.get("model", {}))
     model_cfg["model"]["pretrained"] = False
-    model = build_resnet18(model_cfg, num_classes=num_classes)
+    model = build_model(model_cfg, num_classes=num_classes)
     model.load_state_dict(ckpt["model_state_dict"])
 
     attack_cfg = config.get("attack", {})
